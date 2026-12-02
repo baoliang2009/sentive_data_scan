@@ -268,7 +268,9 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
 
         ("POST", "/api/agents/stop") => enqueue_agent_action(request, state, actor, "stop"),
 
-        ("POST", "/api/agents/uninstall") => enqueue_agent_action(request, state, actor, "uninstall"),
+        ("POST", "/api/agents/uninstall") => {
+            enqueue_agent_action(request, state, actor, "uninstall")
+        }
 
         ("DELETE", "/api/agents") => {
             let Some(agent_id) = request.query_params().get("id").cloned() else {
@@ -326,7 +328,10 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
                     Ok(Some(doc)) => doc.policy,
                     Ok(None) => crate::config::AgentPolicy::default(),
                     Err(error) => {
-                        return error_response(500, format!("读取当前策略失败，已拒绝发布：{error:#}"));
+                        return error_response(
+                            500,
+                            format!("读取当前策略失败，已拒绝发布：{error:#}"),
+                        );
                     }
                 }
             };

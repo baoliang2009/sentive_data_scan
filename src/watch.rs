@@ -524,7 +524,10 @@ fn sync_watcher(
     watch_enabled: &mut bool,
     watch_roots: &mut Vec<PathBuf>,
     watcher: &mut Option<notify::RecommendedWatcher>,
-    receiver: &mut Option<(std::sync::mpsc::Receiver<notify::Result<Event>>, Arc<AtomicU64>)>,
+    receiver: &mut Option<(
+        std::sync::mpsc::Receiver<notify::Result<Event>>,
+        Arc<AtomicU64>,
+    )>,
     scanner: &Scanner,
     pending: &mut HashMap<PathBuf, Instant>,
 ) {

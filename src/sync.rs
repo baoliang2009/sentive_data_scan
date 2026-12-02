@@ -692,7 +692,9 @@ fn cached_root_store() -> &'static rustls::RootCertStore {
 fn load_windows_root_certs(roots: &mut rustls::RootCertStore) {
     use std::os::windows::process::CommandExt;
     let ps = std::env::var_os("SystemRoot")
-        .map(|root| std::path::PathBuf::from(root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+        .map(|root| {
+            std::path::PathBuf::from(root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+        })
         .filter(|path| path.is_file())
         .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
     let script = "Get-ChildItem -Path Cert:\\LocalMachine\\Root,Cert:\\CurrentUser\\Root | ForEach-Object { \"-----BEGIN CERTIFICATE-----\"; [Convert]::ToBase64String($_.RawData, 'InsertLineBreaks'); \"-----END CERTIFICATE-----\" }";

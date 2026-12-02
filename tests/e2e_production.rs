@@ -45,17 +45,18 @@ impl TestServer {
         let ingest_addr = tcp_probe.local_addr()?.to_string();
         drop(tcp_probe);
 
-        let mut cfg = ServerConfig::default();
-        cfg.storage = ServerStorageConfig {
-            database: dir.join("server.db"),
-        };
-        cfg.ingest = IngestConfig {
-            bind: ingest_addr.clone(),
-            protocol: "tcp".to_string(),
-            allow_cidrs,
-            ..IngestConfig::default()
-        };
-        let config = Arc::new(cfg);
+        let config = Arc::new(ServerConfig {
+            storage: ServerStorageConfig {
+                database: dir.join("server.db"),
+            },
+            ingest: IngestConfig {
+                bind: ingest_addr.clone(),
+                protocol: "tcp".to_string(),
+                allow_cidrs,
+                ..IngestConfig::default()
+            },
+            ..ServerConfig::default()
+        });
         let store = Arc::new(ServerStore::open(&config.database_path())?);
         let auth_state = Arc::new(AuthState::new(
             &config,
@@ -117,7 +118,12 @@ impl Drop for TestServer {
     }
 }
 
-fn client_config(dir: &Path, server: &TestServer, agent_token: &str, roots: Vec<PathBuf>) -> Config {
+fn client_config(
+    dir: &Path,
+    server: &TestServer,
+    agent_token: &str,
+    roots: Vec<PathBuf>,
+) -> Config {
     let mut cfg = Config::default();
     cfg.storage.database = dir.join("client.db");
     cfg.scan.roots = roots;
@@ -134,7 +140,6 @@ fn client_config(dir: &Path, server: &TestServer, agent_token: &str, roots: Vec<
         agent_token: agent_token.to_string(),
         sync_interval_secs: 5,
         insecure_tls: true,
-        ..ServerSyncConfig::default()
     };
     cfg
 }
@@ -209,8 +214,7 @@ fn tc_func_01_policy_publish_sync_and_revision_tracking() -> Result<()> {
     let store = Store::open(&base_cfg.database_path())?;
     let identity = Identity::load_or_create(&store, &base_cfg)?;
 
-    let bundle = sync::fetch_policy(&base_cfg)?
-        .expect("客户端应能拉取到已发布的策略 v1");
+    let bundle = sync::fetch_policy(&base_cfg)?.expect("客户端应能拉取到已发布的策略 v1");
     assert_eq!(bundle.revision, 1);
     assert_eq!(bundle.rules.custom.len(), 1);
     sync::save_cached(&store, &bundle)?;
@@ -218,7 +222,10 @@ fn tc_func_01_policy_publish_sync_and_revision_tracking() -> Result<()> {
     let applied = sync::apply_bundle(&base_cfg, &bundle);
     assert_eq!(applied.scan.roots, vec![scan_dir]);
     assert_eq!(applied.scan.allow_globs, vec!["**/ignored/**".to_string()]);
-    assert_eq!(applied.rules.allow_values, vec!["INNER-SEC-000000".to_string()]);
+    assert_eq!(
+        applied.rules.allow_values,
+        vec!["INNER-SEC-000000".to_string()]
+    );
 
     sync::report_revision(&base_cfg, &identity, bundle.revision)?;
     let sync_status = server.store.rule_sync_status()?;
@@ -250,13 +257,21 @@ fn tc_func_02_end_to_end_scan_mask_syslog_and_server_ingest() -> Result<()> {
     )?;
 
     let server = TestServer::start(&srv_dir, "tok-func-02", Vec::new())?;
-    let cfg = Arc::new(client_config(&cli_dir, &server, "tok-func-02", vec![scan_dir.clone()]));
+    let cfg = Arc::new(client_config(
+        &cli_dir,
+        &server,
+        "tok-func-02",
+        vec![scan_dir.clone()],
+    ));
     let store = Arc::new(Store::open(&cfg.database_path())?);
     let rules = RuleSet::build(&cfg.rules)?;
     let scanner = Scanner::new(Arc::clone(&cfg), Arc::clone(&store), rules)?;
 
     let summary = scanner.scan_roots(&[scan_dir], false);
-    assert!(summary.findings >= 3, "文本与 docx 应共检出至少 3 处敏感数据");
+    assert!(
+        summary.findings >= 3,
+        "文本与 docx 应共检出至少 3 处敏感数据"
+    );
     scanner.flush_syslog();
 
     let ok = wait_until(Duration::from_secs(5), || {
@@ -293,20 +308,30 @@ fn tc_func_03_incremental_scan_and_rule_update_rescan() -> Result<()> {
     std::fs::write(&file_path, "联系方式：13900139000\n")?;
 
     let server = TestServer::start(&srv_dir, "tok-func-03", Vec::new())?;
-    let cfg = Arc::new(client_config(&cli_dir, &server, "tok-func-03", vec![scan_dir.clone()]));
+    let cfg = Arc::new(client_config(
+        &cli_dir,
+        &server,
+        "tok-func-03",
+        vec![scan_dir.clone()],
+    ));
     let store = Arc::new(Store::open(&cfg.database_path())?);
     let rules = RuleSet::build(&cfg.rules)?;
     let scanner = Scanner::new(Arc::clone(&cfg), Arc::clone(&store), rules)?;
 
-    let first = scanner.scan_roots(&[scan_dir.clone()], false);
+    let first = scanner.scan_roots(std::slice::from_ref(&scan_dir), false);
     assert_eq!(first.findings, 1);
     scanner.flush_syslog();
     assert!(wait_until(Duration::from_secs(3), || {
-        server.store.events(&EventFilter::default()).map(|(_, c)| c).unwrap_or(0) == 1
+        server
+            .store
+            .events(&EventFilter::default())
+            .map(|(_, c)| c)
+            .unwrap_or(0)
+            == 1
     }));
 
     // 未改动二次扫描：增量跳过，不重复入库
-    let second = scanner.scan_roots(&[scan_dir.clone()], false);
+    let second = scanner.scan_roots(std::slice::from_ref(&scan_dir), false);
     assert_eq!(second.files_unchanged, 1);
     assert_eq!(second.files_scanned, 0);
     scanner.flush_syslog();
@@ -354,10 +379,18 @@ fn tc_func_04_whitelist_globs_and_values_filter() -> Result<()> {
     let scanner = Scanner::new(cfg, Arc::clone(&store), rules)?;
 
     let summary = scanner.scan_roots(&[scan_dir], false);
-    assert_eq!(summary.findings, 1, "白名单路径与白名单值均应被过滤，仅剩 1 条");
+    assert_eq!(
+        summary.findings, 1,
+        "白名单路径与白名单值均应被过滤，仅剩 1 条"
+    );
     scanner.flush_syslog();
     assert!(wait_until(Duration::from_secs(3), || {
-        server.store.events(&EventFilter::default()).map(|(_, c)| c).unwrap_or(0) == 1
+        server
+            .store
+            .events(&EventFilter::default())
+            .map(|(_, c)| c)
+            .unwrap_or(0)
+            == 1
     }));
     Ok(())
 }
@@ -376,7 +409,12 @@ fn tc_func_05_remote_delete_file_end_to_end_and_store_cleanup() -> Result<()> {
     std::fs::write(&target, "联系电话：13612345678\n")?;
 
     let server = TestServer::start(&srv_dir, "tok-func-05", Vec::new())?;
-    let cfg = Arc::new(client_config(&cli_dir, &server, "tok-func-05", vec![scan_dir.clone()]));
+    let cfg = Arc::new(client_config(
+        &cli_dir,
+        &server,
+        "tok-func-05",
+        vec![scan_dir.clone()],
+    ));
     let store = Arc::new(Store::open(&cfg.database_path())?);
     let rules = RuleSet::build(&cfg.rules)?;
     let scanner = Scanner::new(Arc::clone(&cfg), Arc::clone(&store), rules)?;
@@ -384,7 +422,12 @@ fn tc_func_05_remote_delete_file_end_to_end_and_store_cleanup() -> Result<()> {
     scanner.scan_roots(&[scan_dir], false);
     scanner.flush_syslog();
     assert!(wait_until(Duration::from_secs(3), || {
-        server.store.events(&EventFilter::default()).map(|(_, c)| c).unwrap_or(0) == 1
+        server
+            .store
+            .events(&EventFilter::default())
+            .map(|(_, c)| c)
+            .unwrap_or(0)
+            == 1
     }));
 
     let (events, _) = server.store.events(&EventFilter::default())?;
@@ -393,12 +436,22 @@ fn tc_func_05_remote_delete_file_end_to_end_and_store_cleanup() -> Result<()> {
 
     sync::process_remote_commands(&cfg, &cfg, &store);
     assert!(!target.exists(), "物理敏感文件应已被删除");
-    assert!(!store.has_file_or_finding(&target), "本地台账记录应同步清空");
+    assert!(
+        !store.has_file_or_finding(&target),
+        "本地台账记录应同步清空"
+    );
 
     let pending = server.store.pending_commands_for_agent(&cmd.agent_id)?;
-    assert_eq!(pending.len(), 0, "已确认执行的指令不应再以 pending 状态返回");
+    assert_eq!(
+        pending.len(),
+        0,
+        "已确认执行的指令不应再以 pending 状态返回"
+    );
     let (updated_events, _) = server.store.events(&EventFilter::default())?;
-    assert!(updated_events[0].file_deleted, "服务端事件应标记 file_deleted=true");
+    assert!(
+        updated_events[0].file_deleted,
+        "服务端事件应标记 file_deleted=true"
+    );
     Ok(())
 }
 
@@ -471,14 +524,24 @@ fn tc_func_08_delete_agent_cleans_pending_commands() -> Result<()> {
 
     std::fs::write(scan_dir.join("a.txt"), "手机：13512345678\n")?;
     let server = TestServer::start(&srv_dir, "tok-func-08", Vec::new())?;
-    let cfg = Arc::new(client_config(&cli_dir, &server, "tok-func-08", vec![scan_dir.clone()]));
+    let cfg = Arc::new(client_config(
+        &cli_dir,
+        &server,
+        "tok-func-08",
+        vec![scan_dir.clone()],
+    ));
     let store = Arc::new(Store::open(&cfg.database_path())?);
     let rules = RuleSet::build(&cfg.rules)?;
     let scanner = Scanner::new(cfg, store, rules)?;
     scanner.scan_roots(&[scan_dir], false);
     scanner.flush_syslog();
     assert!(wait_until(Duration::from_secs(3), || {
-        server.store.events(&EventFilter::default()).map(|(_, c)| c).unwrap_or(0) == 1
+        server
+            .store
+            .events(&EventFilter::default())
+            .map(|(_, c)| c)
+            .unwrap_or(0)
+            == 1
     }));
 
     let (events, _) = server.store.events(&EventFilter::default())?;
@@ -511,17 +574,28 @@ fn tc_err_01_malformed_and_cjk_cmap_pdf_never_crash_scanner() -> Result<()> {
         scan_dir.join("cjk_gbk.pdf"),
         b"%PDF-1.4\n/Encoding /GBK-EUC-H\n/UniGB-UCS2-H\n(13812345678) Tj\n%%EOF",
     )?;
-    std::fs::write(scan_dir.join("corrupted.pdf"), b"%PDF-1.7\n\x00\xffbroken xref stream")?;
+    std::fs::write(
+        scan_dir.join("corrupted.pdf"),
+        b"%PDF-1.7\n\x00\xffbroken xref stream",
+    )?;
     std::fs::write(scan_dir.join("normal.txt"), "应急手机：13712345678\n")?;
 
     let server = TestServer::start(&srv_dir, "tok-err-01", Vec::new())?;
-    let cfg = Arc::new(client_config(&cli_dir, &server, "tok-err-01", vec![scan_dir.clone()]));
+    let cfg = Arc::new(client_config(
+        &cli_dir,
+        &server,
+        "tok-err-01",
+        vec![scan_dir.clone()],
+    ));
     let store = Arc::new(Store::open(&cfg.database_path())?);
     let rules = RuleSet::build(&cfg.rules)?;
     let scanner = Scanner::new(cfg, store, rules)?;
 
     let summary = scanner.scan_roots(&[scan_dir], false);
-    assert!(summary.findings >= 1, "畸形 PDF 不应阻断同批正常敏感文件检出");
+    assert!(
+        summary.findings >= 1,
+        "畸形 PDF 不应阻断同批正常敏感文件检出"
+    );
     Ok(())
 }
 
@@ -541,7 +615,12 @@ fn tc_err_02_rejects_unauthorized_or_directory_delete_commands() -> Result<()> {
     std::fs::write(&outside_file, "do-not-delete")?;
 
     let server = TestServer::start(&srv_dir, "tok-err-02", Vec::new())?;
-    let cfg = Arc::new(client_config(&cli_dir, &server, "tok-err-02", vec![scan_dir.clone()]));
+    let cfg = Arc::new(client_config(
+        &cli_dir,
+        &server,
+        "tok-err-02",
+        vec![scan_dir.clone()],
+    ));
     let store = Arc::new(Store::open(&cfg.database_path())?);
     let identity = Identity::load_or_create(&store, &cfg)?;
 
@@ -577,7 +656,10 @@ fn tc_err_02_rejects_unauthorized_or_directory_delete_commands() -> Result<()> {
     sync::process_remote_commands(&cfg, &cfg, &store);
     assert!(outside_file.exists(), "受管目录外的越权文件绝不能被删除");
     assert_eq!(
-        server.store.pending_commands_for_agent(&identity.agent_id)?.len(),
+        server
+            .store
+            .pending_commands_for_agent(&identity.agent_id)?
+            .len(),
         0,
         "越权指令应已被回执为 failed 而非继续 pending"
     );
@@ -599,7 +681,6 @@ fn tc_err_03_offline_server_falls_back_to_cached_policy() -> Result<()> {
         agent_token: "tok".to_string(),
         sync_interval_secs: 5,
         insecure_tls: true,
-        ..ServerSyncConfig::default()
     };
     let store = Store::open(&cfg.database_path())?;
     let bundle = sync::SyncedBundle {
@@ -632,17 +713,21 @@ fn tc_err_04_auth_rejection_and_malformed_http_requests() -> Result<()> {
     let server = TestServer::start(&srv_dir, "secret-agent-token", Vec::new())?;
 
     // 错误 token 访问 agent 接口返回 401
-    let mut bad_cfg = Config::default();
-    bad_cfg.server = ServerSyncConfig {
-        enabled: true,
-        url: server.http_url(),
-        agent_token: "wrong-token".to_string(),
-        sync_interval_secs: 5,
-        insecure_tls: true,
-        ..ServerSyncConfig::default()
+    let bad_cfg = Config {
+        server: ServerSyncConfig {
+            enabled: true,
+            url: server.http_url(),
+            agent_token: "wrong-token".to_string(),
+            sync_interval_secs: 5,
+            insecure_tls: true,
+        },
+        ..Config::default()
     };
     let err = sync::fetch_policy(&bad_cfg).unwrap_err();
-    assert!(err.to_string().contains("401"), "错误 token 应返回 401：{err}");
+    assert!(
+        err.to_string().contains("401"),
+        "错误 token 应返回 401：{err}"
+    );
 
     // 发送非法 Content-Length 与 chunked 请求，服务端应安全拒绝且继续健康服务
     let send_raw = |raw: &str| -> Result<String> {
@@ -656,13 +741,23 @@ fn tc_err_04_auth_rejection_and_malformed_http_requests() -> Result<()> {
     };
 
     let bad_len = send_raw("POST /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: notanumber\r\nConnection: close\r\n\r\n")?;
-    assert!(bad_len.contains("400"), "非法 Content-Length 应返回 400：{bad_len}");
+    assert!(
+        bad_len.contains("400"),
+        "非法 Content-Length 应返回 400：{bad_len}"
+    );
 
     let chunked = send_raw("POST /api/login HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")?;
-    assert!(chunked.contains("400"), "不支持的 chunked 应返回 400：{chunked}");
+    assert!(
+        chunked.contains("400"),
+        "不支持的 chunked 应返回 400：{chunked}"
+    );
 
-    let health = send_raw("GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-    assert!(health.contains("200 OK"), "异常请求后服务端应依然可用：{health}");
+    let health =
+        send_raw("GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    assert!(
+        health.contains("200 OK"),
+        "异常请求后服务端应依然可用：{health}"
+    );
     let _ = &server.state;
     Ok(())
 }
@@ -687,7 +782,12 @@ fn tc_err_05_syslog_filters_empty_rule_id_and_survives_garbage() -> Result<()> {
     stream.flush()?;
 
     assert!(wait_until(Duration::from_secs(3), || {
-        server.store.events(&EventFilter::default()).map(|(_, c)| c).unwrap_or(0) == 1
+        server
+            .store
+            .events(&EventFilter::default())
+            .map(|(_, c)| c)
+            .unwrap_or(0)
+            == 1
     }));
     assert!(server.state.ingest_stats.rejected.load(Ordering::Relaxed) >= 1);
     Ok(())
@@ -748,9 +848,13 @@ fn tc_err_07_publish_rules_preserves_policy_on_empty_override() -> Result<()> {
         allow_globs: vec!["*.bak".to_string()],
         allow_values: vec![],
     };
-    server
-        .store
-        .publish_bundle(RulesConfig::default(), initial_policy.clone(), "init", "admin", true)?;
+    server.store.publish_bundle(
+        RulesConfig::default(),
+        initial_policy.clone(),
+        "init",
+        "admin",
+        true,
+    )?;
 
     // 验证服务端当前策略完整保留
     let current = server.store.current_rules()?.expect("should exist");
@@ -785,7 +889,10 @@ fn tc_err_08_binary_empty_and_oversized_file_boundaries() -> Result<()> {
     let scanner = Scanner::new(cfg, store, rules)?;
 
     let summary = scanner.scan_roots(&[scan_dir], false);
-    assert_eq!(summary.findings, 1, "仅 VALID.TXT 应命中，其余边界文件应安全跳过");
+    assert_eq!(
+        summary.findings, 1,
+        "仅 VALID.TXT 应命中，其余边界文件应安全跳过"
+    );
     assert_eq!(summary.files_failed, 0);
     Ok(())
 }
@@ -802,20 +909,34 @@ fn tc_func_09_remote_stop_agent_command_lifecycle() -> Result<()> {
 
     std::fs::write(scan_dir.join("s.txt"), "手机号：13812345678\n")?;
     let server = TestServer::start(&srv_dir, "tok-func-09", Vec::new())?;
-    let cfg = Arc::new(client_config(&cli_dir, &server, "tok-func-09", vec![scan_dir.clone()]));
+    let cfg = Arc::new(client_config(
+        &cli_dir,
+        &server,
+        "tok-func-09",
+        vec![scan_dir.clone()],
+    ));
     let store = Arc::new(Store::open(&cfg.database_path())?);
     let rules = RuleSet::build(&cfg.rules)?;
     let scanner = Scanner::new(Arc::clone(&cfg), Arc::clone(&store), rules)?;
     scanner.scan_roots(&[scan_dir], false);
     scanner.flush_syslog();
     assert!(wait_until(Duration::from_secs(3), || {
-        server.store.events(&EventFilter::default()).map(|(_, c)| c).unwrap_or(0) == 1
+        server
+            .store
+            .events(&EventFilter::default())
+            .map(|(_, c)| c)
+            .unwrap_or(0)
+            == 1
     }));
 
     let agents = server.store.agents()?;
     let agent_id = agents[0].id.clone();
-    let cmd1 = server.store.enqueue_agent_command(&agent_id, "stop", "admin")?;
-    let cmd2 = server.store.enqueue_agent_command(&agent_id, "stop", "admin")?;
+    let cmd1 = server
+        .store
+        .enqueue_agent_command(&agent_id, "stop", "admin")?;
+    let cmd2 = server
+        .store
+        .enqueue_agent_command(&agent_id, "stop", "admin")?;
     assert_eq!(cmd1.id, cmd2.id, "重复下发同类 pending 停止指令应幂等去重");
 
     let signal = sync::process_remote_commands(&cfg, &cfg, &store);

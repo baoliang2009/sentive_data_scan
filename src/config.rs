@@ -800,7 +800,10 @@ pub fn expand_path(path: &Path) -> PathBuf {
         ("%APPDATA%", "APPDATA"),
         ("%LOCALAPPDATA%", "LOCALAPPDATA"),
     ] {
-        if text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if text
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        {
             if let Ok(base) = std::env::var(var) {
                 let rest = text[prefix.len()..].trim_start_matches(['/', '\\']);
                 return if rest.is_empty() {

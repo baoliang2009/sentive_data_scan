@@ -382,7 +382,11 @@ fn send_linux(title: &str, body: &str, severity: Severity) -> Result<()> {
 fn send_windows(title: &str, body: &str, severity: Severity, sound: bool) -> Result<()> {
     let xml_title = xml_escape(title);
     let xml_body = xml_escape(body);
-    let audio_xml = if sound { "" } else { "<audio silent=\"true\"/>" };
+    let audio_xml = if sound {
+        ""
+    } else {
+        "<audio silent=\"true\"/>"
+    };
     let script = format!(
         r#"$ErrorActionPreference = 'Stop'
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null

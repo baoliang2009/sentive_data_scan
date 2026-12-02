@@ -490,11 +490,7 @@ fn handle_config(config: &Config, config_path: &Path, command: ConfigCommand) ->
     }
 }
 
-fn handle_autostart(
-    config: &Config,
-    config_path: &Path,
-    command: AutostartCommand,
-) -> Result<()> {
+fn handle_autostart(config: &Config, config_path: &Path, command: AutostartCommand) -> Result<()> {
     match command {
         AutostartCommand::Install => {
             autostart::install(config_path)?;

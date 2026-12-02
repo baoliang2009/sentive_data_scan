@@ -204,8 +204,10 @@ impl Store {
                 clauses.join(" OR ")
             );
             let mut stmt = conn.prepare(&sql)?;
-            let params_refs: Vec<&dyn rusqlite::ToSql> =
-                params_vec.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let params_refs: Vec<&dyn rusqlite::ToSql> = params_vec
+                .iter()
+                .map(|s| s as &dyn rusqlite::ToSql)
+                .collect();
             let rows = stmt.query_map(params_refs.as_slice(), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -412,15 +414,19 @@ impl Store {
         };
 
         // 先按筛选条件统计各严重级别数量
-        let count_sql = format!(
-            "SELECT severity, COUNT(*) FROM findings {base_where} GROUP BY severity"
-        );
+        let count_sql =
+            format!("SELECT severity, COUNT(*) FROM findings {base_where} GROUP BY severity");
         let mut count_stmt = conn.prepare(&count_sql)?;
-        let base_refs: Vec<&dyn rusqlite::ToSql> =
-            base_params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let base_refs: Vec<&dyn rusqlite::ToSql> = base_params
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
         let mut counts = HashMap::new();
         let count_rows = count_stmt.query_map(base_refs.as_slice(), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as usize))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as usize,
+            ))
         })?;
         for row in count_rows {
             let (sev, cnt) = row?;
@@ -442,12 +448,13 @@ impl Store {
         };
 
         let total_sql = format!("SELECT COUNT(*) FROM findings {page_where}");
-        let page_refs: Vec<&dyn rusqlite::ToSql> =
-            page_params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
-        let total: usize = conn
-            .query_row(&total_sql, page_refs.as_slice(), |row| {
-                Ok(row.get::<_, i64>(0)?.max(0) as usize)
-            })?;
+        let page_refs: Vec<&dyn rusqlite::ToSql> = page_params
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
+        let total: usize = conn.query_row(&total_sql, page_refs.as_slice(), |row| {
+            Ok(row.get::<_, i64>(0)?.max(0) as usize)
+        })?;
 
         page_params.push((limit as i64).into());
         let lim_idx = page_params.len();
@@ -460,8 +467,10 @@ impl Store {
              LIMIT ?{lim_idx} OFFSET ?{off_idx}"
         );
         let mut page_stmt = conn.prepare(&page_sql)?;
-        let full_refs: Vec<&dyn rusqlite::ToSql> =
-            page_params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let full_refs: Vec<&dyn rusqlite::ToSql> = page_params
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
         let rows = page_stmt.query_map(full_refs.as_slice(), map_finding)?;
         let mut items = Vec::new();
         for row in rows {
