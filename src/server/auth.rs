@@ -133,19 +133,16 @@ impl Sessions {
 
     pub fn issue(&self) -> String {
         let token = random_token();
-        if let Ok(mut map) = self.inner.lock() {
-            // 顺手清理过期会话，避免长期运行后无限增长。
-            let now = Instant::now();
-            map.retain(|_, expires| *expires > now);
-            map.insert(token.clone(), Instant::now() + self.ttl);
-        }
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // 顺手清理过期会话，避免长期运行后无限增长。
+        let now = Instant::now();
+        map.retain(|_, expires| *expires > now);
+        map.insert(token.clone(), Instant::now() + self.ttl);
         token
     }
 
     pub fn valid(&self, token: &str) -> bool {
-        let Ok(mut map) = self.inner.lock() else {
-            return false;
-        };
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         match map.get(token) {
             Some(expires) if *expires > now => true,
@@ -158,9 +155,8 @@ impl Sessions {
     }
 
     pub fn revoke(&self, token: &str) {
-        if let Ok(mut map) = self.inner.lock() {
-            map.remove(token);
-        }
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(token);
     }
 }
 

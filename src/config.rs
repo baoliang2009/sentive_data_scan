@@ -795,6 +795,22 @@ pub fn expand_path(path: &Path) -> PathBuf {
             return PathBuf::from(home).join(rest);
         }
     }
+    for (prefix, var) in [
+        ("%USERPROFILE%", "USERPROFILE"),
+        ("%APPDATA%", "APPDATA"),
+        ("%LOCALAPPDATA%", "LOCALAPPDATA"),
+    ] {
+        if text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            if let Ok(base) = std::env::var(var) {
+                let rest = text[prefix.len()..].trim_start_matches(['/', '\\']);
+                return if rest.is_empty() {
+                    PathBuf::from(base)
+                } else {
+                    PathBuf::from(base).join(rest)
+                };
+            }
+        }
+    }
     path.to_path_buf()
 }
 
@@ -802,7 +818,7 @@ fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for path in paths {
-        let normalized = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let normalized = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if seen.insert(normalized.clone()) {
             out.push(path);
         }
@@ -875,6 +891,10 @@ fn xdg_user_dir(key: &str) -> Option<PathBuf> {
             .replace("${HOME}", &home.to_string_lossy())
             .replace("$HOME", &home.to_string_lossy());
         let path = PathBuf::from(expanded);
+        // XDG 规范中设为 "$HOME/" 表示禁用该用户目录，不可把整个主目录纳入扫描。
+        if path == home {
+            return None;
+        }
         if path.is_absolute() {
             return Some(path);
         }

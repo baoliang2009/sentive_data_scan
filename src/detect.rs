@@ -117,16 +117,21 @@ impl Detector {
         let bytes =
             fs::read(path).with_context(|| format!("无法读取 PDF 文件 {}", path.display()))?;
         let content_hash = sha256_hex(&bytes);
-        let mut text = match std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&bytes))
-        {
-            Ok(Ok(text)) => text,
-            Ok(Err(error)) => {
-                tracing::debug!(path = %path.display(), error = %error, "PDF 文本抽取失败");
-                return Ok(ExtractOutcome::Skip("PDF 无法解析或已加密"));
-            }
-            Err(_) => {
-                tracing::warn!(path = %path.display(), "PDF 解析触发异常，已跳过");
-                return Ok(ExtractOutcome::Skip("PDF 解析异常"));
+        let mut text = if has_unsupported_pdf_cmap(&bytes) {
+            tracing::debug!(path = %path.display(), "PDF 包含 pdf-extract 不支持的 CJK 编码，直接走兜底抽取");
+            safe_pdf_fallback(&bytes)
+        } else {
+            match catch_unwind_silent(|| pdf_extract::extract_text_from_mem(&bytes)) {
+                Ok(Ok(text)) if !text.trim().is_empty() => text,
+                Ok(Ok(_)) => safe_pdf_fallback(&bytes),
+                Ok(Err(error)) => {
+                    tracing::debug!(path = %path.display(), error = %error, "pdf-extract 解析失败，尝试兜底抽取");
+                    safe_pdf_fallback(&bytes)
+                }
+                Err(_) => {
+                    tracing::debug!(path = %path.display(), "pdf-extract 遇到不支持的编码，切换兜底抽取");
+                    safe_pdf_fallback(&bytes)
+                }
             }
         };
         if text.len() > MAX_OFFICE_TEXT_BYTES {
@@ -243,6 +248,149 @@ fn is_office_content(name: &str, extension: &str) -> bool {
         "xlsx" | "et" => name == "xl/sharedStrings.xml" || name.starts_with("xl/worksheets/sheet"),
         "pptx" | "dps" => name.starts_with("ppt/slides/slide"),
         _ => false,
+    }
+}
+
+fn has_unsupported_pdf_cmap(bytes: &[u8]) -> bool {
+    const UNSUPPORTED_CMAPS: &[&[u8]] = &[
+        b"GBK-EUC-H",
+        b"GBK-EUC-V",
+        b"UniGB-UCS2-H",
+        b"UniGB-UCS2-V",
+        b"UniGB-UTF16-H",
+        b"GBpc-EUC-H",
+        b"GB-EUC-H",
+        b"B5pc-H",
+        b"B5pc-V",
+        b"ETen-B5-H",
+        b"ETen-B5-V",
+        b"UniCNS-UCS2-H",
+        b"UniCNS-UTF16-H",
+        b"UniJIS-UCS2-H",
+        b"UniKS-UCS2-H",
+        b"KSC-EUC-H",
+    ];
+    UNSUPPORTED_CMAPS
+        .iter()
+        .any(|pat| bytes.windows(pat.len()).any(|w| w == *pat))
+}
+
+fn catch_unwind_silent<F, R>(f: F) -> std::thread::Result<R>
+where
+    F: FnOnce() -> R + std::panic::UnwindSafe,
+{
+    use std::cell::Cell;
+    use std::sync::Once;
+
+    thread_local! {
+        static SUPPRESS_PANIC_PRINT: Cell<bool> = const { Cell::new(false) };
+    }
+    static INIT_HOOK: Once = Once::new();
+    INIT_HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let suppressed = SUPPRESS_PANIC_PRINT.with(|flag| flag.get());
+            if !suppressed {
+                prev(info);
+            }
+        }));
+    });
+
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SUPPRESS_PANIC_PRINT.with(|flag| flag.set(false));
+        }
+    }
+
+    SUPPRESS_PANIC_PRINT.with(|flag| flag.set(true));
+    let _guard = Guard;
+    std::panic::catch_unwind(f)
+}
+
+fn safe_pdf_fallback(bytes: &[u8]) -> String {
+    match catch_unwind_silent(|| extract_pdf_fallback(bytes)) {
+        Ok(text) => text,
+        Err(_) => {
+            tracing::debug!("PDF 兜底解析触发内部 panic，已跳过该文件");
+            String::new()
+        }
+    }
+}
+
+/// 当 `pdf-extract` 遇到不支持的 CMap 编码（如 B5pc-H/GBK-EUC-H）时，
+/// 用 `lopdf` 直接读取各页面解压后的内容流并提取括号/十六进制文本操作符。
+fn extract_pdf_fallback(bytes: &[u8]) -> String {
+    let Ok(doc) = lopdf::Document::load_mem(bytes) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for page_id in doc.page_iter() {
+        let Ok(content) = doc.get_page_content(page_id) else {
+            continue;
+        };
+        let Ok(decoded) = lopdf::content::Content::decode(&content) else {
+            continue;
+        };
+        for op in decoded.operations {
+            match op.operator.as_str() {
+                "Tj" | "'" | "\"" => {
+                    for operand in op.operands {
+                        if let Ok(raw) = operand.as_str() {
+                            push_pdf_bytes(&mut out, raw);
+                        }
+                    }
+                }
+                "TJ" => {
+                    for operand in op.operands {
+                        if let Ok(arr) = operand.as_array() {
+                            for item in arr {
+                                if let Ok(raw) = item.as_str() {
+                                    push_pdf_bytes(&mut out, raw);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push('\n');
+        if out.len() > MAX_OFFICE_TEXT_BYTES {
+            break;
+        }
+    }
+    out
+}
+
+fn push_pdf_bytes(out: &mut String, raw: &[u8]) {
+    if raw.is_empty() {
+        return;
+    }
+    if raw.starts_with(&[0xFE, 0xFF]) && raw.len() >= 4 {
+        let units: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        out.push_str(&String::from_utf16_lossy(&units));
+        out.push(' ');
+        return;
+    }
+    if let Ok(s) = std::str::from_utf8(raw) {
+        out.push_str(s);
+        out.push(' ');
+        return;
+    }
+    let (decoded, _, _) = encoding_rs::BIG5.decode(raw);
+    if !decoded.contains('\u{FFFD}') {
+        out.push_str(&decoded);
+        out.push(' ');
+    } else {
+        let (gbk, _, _) = encoding_rs::GB18030.decode(raw);
+        out.push_str(&gbk);
+        out.push(' ');
     }
 }
 

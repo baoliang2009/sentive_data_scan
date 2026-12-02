@@ -211,7 +211,8 @@ mod imp {
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
             .replace('`', "\\`")
-            .replace('$', "\\$");
+            .replace('$', "\\$")
+            .replace('%', "%%");
         format!("\"{escaped}\"")
     }
 }
@@ -375,21 +376,42 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use anyhow::{bail, Result};
+    use anyhow::{bail, Context, Result};
 
     use super::{config_absolute, exe_path, WINDOWS_TASK};
+
+    fn vbs_launcher_path() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("DataSentinel")
+            .join("launch-daemon.vbs")
+    }
+
+    fn write_vbs_launcher(exe: &Path, config: &Path) -> Result<PathBuf> {
+        let vbs_path = vbs_launcher_path();
+        if let Some(parent) = vbs_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("无法创建自启脚本目录 {}", parent.display()))?;
+        }
+        let exe_str = exe.display().to_string().replace('"', "\"\"");
+        let cfg_str = config.display().to_string().replace('"', "\"\"");
+        let script = format!(
+            "CreateObject(\"WScript.Shell\").Run \"\"\"{exe_str}\"\" daemon --config \"\"{cfg_str}\"\"\", 0, False\r\n"
+        );
+        std::fs::write(&vbs_path, script)
+            .with_context(|| format!("无法写入静默自启脚本 {}", vbs_path.display()))?;
+        Ok(vbs_path)
+    }
 
     pub fn install(config_path: &Path) -> Result<()> {
         let exe = exe_path()?;
         let config = config_absolute(config_path)?;
-        let command = format!(
-            "\"{}\" daemon --config \"{}\"",
-            exe.display(),
-            config.display()
-        );
+        // 通过 wscript.exe 拉起 VBS 静默启动守护进程，避免弹出黑色控制台窗口并规避 /TR 261 字符限制。
+        let vbs_path = write_vbs_launcher(&exe, &config)?;
+        let command = format!("wscript.exe \"{}\"", vbs_path.display());
 
         let status = Command::new("schtasks")
             .args([
@@ -408,7 +430,7 @@ mod imp {
             .arg("/F")
             .status();
         if matches!(status, Ok(status) if status.success()) {
-            println!("已创建登录启动任务计划: {WINDOWS_TASK}");
+            println!("已创建登录静默启动任务计划: {WINDOWS_TASK}");
             return Ok(());
         }
 
@@ -419,7 +441,7 @@ mod imp {
             .arg("/f")
             .status();
         if matches!(status, Ok(status) if status.success()) {
-            println!("任务计划创建失败，已写入注册表自启项: {run_key}");
+            println!("任务计划创建失败，已写入注册表静默自启项: {run_key}");
             return Ok(());
         }
         bail!("无法安装 Windows 自启项（任务计划与注册表均失败）");
@@ -433,6 +455,7 @@ mod imp {
         let _ = Command::new("reg")
             .args(["delete", run_key, "/v", WINDOWS_TASK, "/f"])
             .status();
+        let _ = std::fs::remove_file(vbs_launcher_path());
         println!("已移除 Windows 自启项。");
         Ok(())
     }

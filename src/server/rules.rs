@@ -40,6 +40,14 @@ struct StoredBundlePayload {
     policy: AgentPolicy,
 }
 
+fn count_effective_rules(rules: &RulesConfig) -> usize {
+    let builtin_active = crate::rules::builtin::BUILTIN_RULES
+        .iter()
+        .filter(|rule| !rules.disabled.iter().any(|id| id == rule.id))
+        .count();
+    builtin_active + rules.custom.len()
+}
+
 fn decode_bundle_payload(payload: &str) -> Result<(RulesConfig, AgentPolicy)> {
     let value: serde_json::Value = serde_json::from_str(payload)?;
     if value.get("rules").is_some() {
@@ -99,9 +107,7 @@ impl ServerStore {
         };
         let (rules, policy) = decode_bundle_payload(&payload)
             .with_context(|| format!("规则版本 {revision} 的 JSON 无法解析"))?;
-        let rule_count = RuleSet::build(&rules)
-            .map(|set| set.rules().len())
-            .unwrap_or(0);
+        let rule_count = count_effective_rules(&rules);
         Ok(Some(RulesDocument {
             revision,
             updated_at: created_at,
@@ -132,9 +138,7 @@ impl ServerStore {
                 Ok(parsed) => parsed,
                 Err(_) => continue,
             };
-            let rule_count = RuleSet::build(&rules)
-                .map(|set| set.rules().len())
-                .unwrap_or(0);
+            let rule_count = count_effective_rules(&rules);
             out.push(RulesDocument {
                 revision,
                 updated_at: created_at,
@@ -227,12 +231,19 @@ impl ServerStore {
 
     /// 客户端上报「我已应用版本 X」。
     pub fn record_agent_revision(&self, agent_id: &str, revision: i64) -> Result<()> {
-        let conn = self.conn()?;
-        conn.execute(
+        let mut conn = self.conn()?;
+        let now = now_ts();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO agent_rule_state(agent_id, revision, updated_at) VALUES(?1, ?2, ?3)
              ON CONFLICT(agent_id) DO UPDATE SET revision = excluded.revision, updated_at = excluded.updated_at",
-            params![agent_id, revision, now_ts()],
+            params![agent_id, revision, now],
         )?;
+        tx.execute(
+            "UPDATE agents SET rule_revision = ?2 WHERE id = ?1",
+            params![agent_id, revision],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -249,10 +260,15 @@ impl ServerStore {
         {
             let mut stmt = conn.prepare(
                 "SELECT a.id, a.hostname, a.username, a.last_seen,
-                        COALESCE(s.revision, 0) AS applied
+                        COALESCE(s.revision, a.rule_revision, 0) AS applied
                  FROM agents a
                  LEFT JOIN agent_rule_state s ON s.agent_id = a.id
-                 ORDER BY a.last_seen DESC",
+                 UNION ALL
+                 SELECT s.agent_id, s.agent_id AS hostname, '' AS username, s.updated_at AS last_seen,
+                        s.revision AS applied
+                 FROM agent_rule_state s
+                 WHERE NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = s.agent_id)
+                 ORDER BY last_seen DESC",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok(serde_json::json!({

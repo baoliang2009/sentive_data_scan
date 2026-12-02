@@ -318,13 +318,13 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
                     }
                 }
             } else {
-                state
-                    .store
-                    .current_rules()
-                    .ok()
-                    .flatten()
-                    .map(|doc| doc.policy)
-                    .unwrap_or_default()
+                match state.store.current_rules() {
+                    Ok(Some(doc)) => doc.policy,
+                    Ok(None) => crate::config::AgentPolicy::default(),
+                    Err(error) => {
+                        return error_response(500, format!("读取当前策略失败，已拒绝发布：{error:#}"));
+                    }
+                }
             };
             match state.store.publish_bundle(rules, policy, note, actor, true) {
                 Ok(doc) => created(json!({

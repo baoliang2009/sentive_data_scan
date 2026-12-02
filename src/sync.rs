@@ -97,14 +97,25 @@ pub fn fetch_policy(config: &Config) -> Result<Option<SyncedBundle>> {
         return Ok(None);
     };
     let token = config.server.agent_token.trim();
-    let (status, body) = http_request(
+    let result = http_request(
         "GET",
         &base_url,
         "/api/agent/rules",
         token,
         None,
         config.server.insecure_tls,
-    )?;
+    );
+    let (status, body) = match result {
+        Ok(res) => res,
+        Err(error) => {
+            if config.server.url.trim().is_empty() && config.syslog.uses_mdns() {
+                let timeout =
+                    Duration::from_millis(config.syslog.mdns_timeout_ms.clamp(500, 30_000));
+                crate::mdns::global_resolver(&config.syslog.mdns_service, timeout).invalidate();
+            }
+            return Err(error);
+        }
+    };
     if status == 401 {
         bail!("拉取服务端策略鉴权失败（401），请检查 [server] agent_token");
     }
@@ -135,9 +146,6 @@ pub fn fetch_commands(config: &Config, identity: &Identity) -> Result<Vec<Remote
         return Ok(Vec::new());
     };
     let token = config.server.agent_token.trim();
-    if token.is_empty() {
-        bail!("未配置 [server] agent_token，无法拉取服务端远程指令");
-    }
     let path = format!(
         "/api/agent/commands?agent_id={}",
         percent_encode(&identity.agent_id)
@@ -253,15 +261,22 @@ fn safe_delete_file(config: &Config, store: &Store, raw_path: &str) -> Result<St
         bail!("目标文件不在受管目录或扫描台账中，已拒绝删除");
     }
     if !target.exists() {
-        let _ = store.remove_file(&target);
+        remove_store_records(store, &target, &canonical);
         return Ok("文件已不存在，已清理本地台账".to_string());
     }
     if !target.is_file() {
         bail!("目标不是普通文件，拒绝删除");
     }
     std::fs::remove_file(&target).with_context(|| format!("删除文件失败: {}", target.display()))?;
-    let _ = store.remove_file(&target);
+    remove_store_records(store, &target, &canonical);
     Ok("已删除文件".to_string())
+}
+
+fn remove_store_records(store: &Store, target: &std::path::Path, canonical: &std::path::Path) {
+    let _ = store.remove_file(target);
+    if canonical != target {
+        let _ = store.remove_file(canonical);
+    }
 }
 
 fn percent_encode(input: &str) -> String {
@@ -385,13 +400,33 @@ fn http_request_parts(
     body: Option<&[u8]>,
     insecure_tls: bool,
 ) -> Result<(u16, Vec<u8>)> {
-    let addr = (parsed.host, parsed.port)
+    let mut addrs: Vec<_> = (parsed.host, parsed.port)
         .to_socket_addrs()
         .with_context(|| format!("解析服务端地址失败：{}:{}", parsed.host, parsed.port))?
-        .next()
-        .context("未解析到服务端 IP")?;
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .with_context(|| format!("连接服务端失败：{addr}"))?;
+        .collect();
+    if addrs.is_empty() {
+        bail!("未解析到服务端 IP");
+    }
+    // 优先尝试 IPv4，避免 mDNS 或 DNS 返回的不可达 IPv6 导致连接超时失败
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+    let mut stream = None;
+    let mut last_err = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(5)) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(err) => last_err = Some((addr, err)),
+        }
+    }
+    let stream = match stream {
+        Some(s) => s,
+        None => {
+            let (addr, err) = last_err.expect("at least one address");
+            return Err(err).with_context(|| format!("连接服务端失败：{addr}"));
+        }
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -443,6 +478,10 @@ fn http_request_parts(
 fn read_http_bytes<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
@@ -450,6 +489,36 @@ fn read_http_bytes<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
                 out.extend_from_slice(&buf[..n]);
                 if out.len() > 8 * 1024 * 1024 {
                     bail!("服务端响应过大");
+                }
+                if header_end.is_none() {
+                    if let Some(pos) = out.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos);
+                        let head = String::from_utf8_lossy(&out[..pos]);
+                        for line in head.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse::<usize>().ok();
+                                } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                                    && v.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(pos) = header_end {
+                    let body_start = pos + 4;
+                    if is_chunked {
+                        if decode_chunked(&out[body_start..]).is_ok() {
+                            break;
+                        }
+                    } else if let Some(len) = content_length {
+                        if out.len() >= body_start + len {
+                            out.truncate(body_start + len);
+                            break;
+                        }
+                    }
                 }
             }
             Err(err)
@@ -478,7 +547,47 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .context("无法解析 HTTP 状态码")?;
-    Ok((status, raw[split + 4..].to_vec()))
+    let is_chunked = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let raw_body = &raw[split + 4..];
+    let body = if is_chunked {
+        decode_chunked(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((status, body))
+}
+
+fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let Some(line_end) = input.windows(2).position(|w| w == b"\r\n") else {
+            bail!("chunked 响应不完整");
+        };
+        let size_str = std::str::from_utf8(&input[..line_end])
+            .context("chunked 长度非法")?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16).context("解析 chunked 长度失败")?;
+        input = &input[line_end + 2..];
+        if size == 0 {
+            if input.starts_with(b"\r\n") || input.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(out);
+            }
+            bail!("chunked 结束标记不完整");
+        }
+        if input.len() < size + 2 {
+            bail!("chunked 数据截断");
+        }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
+    }
 }
 
 fn build_tls_config(insecure: bool) -> Result<ClientConfig> {
@@ -489,10 +598,63 @@ fn build_tls_config(insecure: bool) -> Result<ClientConfig> {
             .with_no_client_auth();
         return Ok(config);
     }
-    let roots = rustls::RootCertStore::empty();
+    let roots = cached_root_store();
     Ok(ClientConfig::builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(roots.clone())
         .with_no_client_auth())
+}
+
+fn cached_root_store() -> &'static rustls::RootCertStore {
+    static STORE: std::sync::OnceLock<rustls::RootCertStore> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        #[cfg(not(target_os = "windows"))]
+        {
+            let cert_paths = [
+                "/etc/ssl/cert.pem",                  // macOS / FreeBSD
+                "/etc/ssl/certs/ca-certificates.crt", // Debian / Ubuntu / Alpine / Kylin
+                "/etc/pki/tls/certs/ca-bundle.crt",   // RHEL / CentOS / Fedora / Kylin Server
+                "/etc/ssl/ca-bundle.pem",             // openSUSE
+            ];
+            for path in cert_paths {
+                if let Ok(file) = std::fs::File::open(path) {
+                    let mut reader = std::io::BufReader::new(file);
+                    for cert in rustls_pemfile::certs(&mut reader).flatten() {
+                        let _ = roots.add(cert);
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            load_windows_root_certs(&mut roots);
+        }
+        roots
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn load_windows_root_certs(roots: &mut rustls::RootCertStore) {
+    use std::os::windows::process::CommandExt;
+    let ps = std::env::var_os("SystemRoot")
+        .map(|root| std::path::PathBuf::from(root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+    let script = "Get-ChildItem -Path Cert:\\LocalMachine\\Root,Cert:\\CurrentUser\\Root | ForEach-Object { \"-----BEGIN CERTIFICATE-----\"; [Convert]::ToBase64String($_.RawData, 'InsertLineBreaks'); \"-----END CERTIFICATE-----\" }";
+    let Ok(output) = std::process::Command::new(ps)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(0x0800_0000)
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let mut reader = std::io::Cursor::new(output.stdout);
+    for cert in rustls_pemfile::certs(&mut reader).flatten() {
+        let _ = roots.add(cert);
+    }
 }
 
 #[derive(Debug)]

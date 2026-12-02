@@ -140,8 +140,12 @@ fn whoami() -> Option<String> {
 
 #[cfg(windows)]
 fn whoami() -> Option<String> {
-    // Windows 的 `whoami` 输出形如 `domain\user`，只保留用户名部分。
-    let output = std::process::Command::new("whoami").output().ok()?;
+    use std::os::windows::process::CommandExt;
+    // Windows 的 `whoami` 输出形如 `domain\user`，只保留用户名部分；加 CREATE_NO_WINDOW 防闪屏。
+    let output = std::process::Command::new("whoami")
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }

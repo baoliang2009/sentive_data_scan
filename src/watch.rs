@@ -29,6 +29,15 @@ const EVENT_QUEUE_CAPACITY: usize = 8192;
 const HEARTBEAT_INTERVAL_SECS: u64 = 300;
 
 pub fn run(config: Arc<Config>, scanner: Arc<Scanner>, notifier: Notifier) -> Result<()> {
+    run_with_config_path(config, scanner, notifier, None)
+}
+
+pub fn run_with_config_path(
+    config: Arc<Config>,
+    scanner: Arc<Scanner>,
+    notifier: Notifier,
+    config_path: Option<PathBuf>,
+) -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     let running_flag = running.clone();
     if let Err(error) = ctrlc::set_handler(move || {
@@ -36,7 +45,7 @@ pub fn run(config: Arc<Config>, scanner: Arc<Scanner>, notifier: Notifier) -> Re
     }) {
         tracing::warn!(error = %error, "注册 Ctrl-C 处理器失败");
     }
-    run_loop(config, scanner, notifier, running)
+    run_loop(config, scanner, notifier, running, config_path)
 }
 
 /// Run the watcher loop without installing a Ctrl-C handler.
@@ -45,7 +54,22 @@ pub fn run(config: Arc<Config>, scanner: Arc<Scanner>, notifier: Notifier) -> Re
 /// as `sentinel ui`: the console keeps the default SIGINT behaviour, so Ctrl-C
 /// still terminates the whole process instead of only stopping the watcher.
 pub fn run_detached(config: Arc<Config>, scanner: Arc<Scanner>, notifier: Notifier) -> Result<()> {
-    run_loop(config, scanner, notifier, Arc::new(AtomicBool::new(true)))
+    run_detached_with_config_path(config, scanner, notifier, None)
+}
+
+pub fn run_detached_with_config_path(
+    config: Arc<Config>,
+    scanner: Arc<Scanner>,
+    notifier: Notifier,
+    config_path: Option<PathBuf>,
+) -> Result<()> {
+    run_loop(
+        config,
+        scanner,
+        notifier,
+        Arc::new(AtomicBool::new(true)),
+        config_path,
+    )
 }
 
 fn build_watcher(
@@ -80,7 +104,19 @@ fn build_watcher(
                 tracing::info!(path = %root.display(), "开始监听目录");
             }
             Err(error) => {
-                tracing::warn!(path = %root.display(), error = %error, "监听目录失败");
+                let msg = error.to_string();
+                if msg.contains("No space left on device")
+                    || msg.contains("ENOSPC")
+                    || msg.contains("MaxFilesWatch")
+                {
+                    tracing::warn!(
+                        path = %root.display(),
+                        error = %error,
+                        "监听目录失败：已达系统 inotify 上限，请适当调大 fs.inotify.max_user_watches"
+                    );
+                } else {
+                    tracing::warn!(path = %root.display(), error = %error, "监听目录失败");
+                }
             }
         }
     }
@@ -108,12 +144,18 @@ fn scan_interval(config: &Config) -> Option<Duration> {
     }
 }
 
+fn file_mtime(path: Option<&PathBuf>) -> Option<std::time::SystemTime> {
+    path.and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
+}
+
 fn run_loop(
-    base_config: Arc<Config>,
+    mut base_config: Arc<Config>,
     mut scanner: Arc<Scanner>,
     notifier: Notifier,
     running: Arc<AtomicBool>,
+    config_path: Option<PathBuf>,
 ) -> Result<()> {
+    let mut last_config_mtime = file_mtime(config_path.as_ref());
     let store = Arc::clone(&scanner.store);
     let mut current_bundle = crate::sync::load_cached(&store);
     match crate::sync::fetch_policy(&base_config) {
@@ -154,21 +196,26 @@ fn run_loop(
         "数据哨兵守护进程启动"
     );
 
-    let (mut _watcher, mut receiver) = if active_config.watch.enabled {
+    let mut watch_enabled = active_config.watch.enabled;
+    let (mut _watcher, mut receiver) = if watch_enabled {
         let (w, rx, dropped) = build_watcher(&watch_roots)?;
         (Some(w), Some((rx, dropped)))
     } else {
         (None, None)
     };
 
+    let full_scan_running = Arc::new(AtomicBool::new(false));
     if (active_config.scan.scan_on_startup || scanner.rules_changed()) && !scan_roots.is_empty() {
         if scanner.rules_changed() {
             tracing::info!("检测规则已变化，强制执行一次全量对账");
         }
-        tracing::info!("开始启动对账扫描");
-        let summary = scanner.scan_roots(&scan_roots, false);
-        log_summary(&summary, "启动扫描");
-        scanner.flush_syslog();
+        tracing::info!("开始启动对账扫描（后台线程）");
+        spawn_background_scan(
+            Arc::clone(&scanner),
+            scan_roots.clone(),
+            "启动扫描",
+            Arc::clone(&full_scan_running),
+        );
     } else if scan_roots.is_empty() {
         tracing::info!("当前未配置扫描目录，等待服务端下发策略");
     }
@@ -183,8 +230,8 @@ fn run_loop(
     let debounce = Duration::from_millis(active_config.watch.debounce_ms.max(200));
     let max_pending = active_config.watch.max_pending.max(100);
     let mut interval = scan_interval(&active_config);
-    let sync_interval = Duration::from_secs(base_config.server.sync_interval_secs.max(5));
-    let cmd_interval = Duration::from_secs(base_config.server.sync_interval_secs.clamp(5, 10));
+    let mut sync_interval = Duration::from_secs(base_config.server.sync_interval_secs.max(5));
+    let mut cmd_interval = Duration::from_secs(base_config.server.sync_interval_secs.clamp(5, 10));
 
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
     let mut last_full_scan = Instant::now();
@@ -250,9 +297,50 @@ fn run_loop(
             last_heartbeat = Instant::now();
         }
 
-        // 定期轮询服务端远程指令（如删除敏感文件），保持较短间隔以快速响应。
+        // 定期轮询服务端远程指令（如删除敏感文件），并检测本地 config.toml 是否被网页端保存更新。
         if last_cmd_poll.elapsed() >= cmd_interval {
             last_cmd_poll = Instant::now();
+            let cur_mtime = file_mtime(config_path.as_ref());
+            if cur_mtime != last_config_mtime {
+                last_config_mtime = cur_mtime;
+                if let Some(path) = config_path.as_deref() {
+                    if let Ok((reloaded, _)) = Config::load(Some(path)) {
+                        tracing::info!(path = %path.display(), "检测到本地配置已更新，正在热重载后台监控");
+                        base_config = Arc::new(reloaded);
+                        sync_interval =
+                            Duration::from_secs(base_config.server.sync_interval_secs.max(5));
+                        cmd_interval =
+                            Duration::from_secs(base_config.server.sync_interval_secs.clamp(5, 10));
+                        let merged = Arc::new(match &current_bundle {
+                            Some(bundle) => crate::sync::apply_bundle(&base_config, bundle),
+                            None => (*base_config).clone(),
+                        });
+                        if let Ok(next_scanner) = crate::rules::RuleSet::build(&merged.rules)
+                            .and_then(|rules| {
+                                Scanner::new(Arc::clone(&merged), Arc::clone(&store), rules)
+                            })
+                        {
+                            scanner = Arc::new(next_scanner);
+                            active_config = merged;
+                            scan_roots = active_config.effective_roots();
+                            interval = scan_interval(&active_config);
+                            let next_watch_roots = canonical_watch_roots(&active_config);
+                            sync_watcher(
+                                active_config.watch.enabled,
+                                next_watch_roots,
+                                &mut watch_enabled,
+                                &mut watch_roots,
+                                &mut _watcher,
+                                &mut receiver,
+                                &scanner,
+                                &mut pending,
+                            );
+                        }
+                        // 配置刚更新，立即触发一次策略拉取
+                        last_sync = Instant::now() - sync_interval;
+                    }
+                }
+            }
             crate::sync::process_remote_commands(&base_config, &active_config, &store);
         }
 
@@ -272,20 +360,16 @@ fn run_loop(
                             scan_roots = active_config.effective_roots();
                             interval = scan_interval(&active_config);
                             let next_watch_roots = canonical_watch_roots(&active_config);
-                            if next_watch_roots != watch_roots {
-                                watch_roots = next_watch_roots;
-                                if active_config.watch.enabled {
-                                    match build_watcher(&watch_roots) {
-                                        Ok((w, rx, dropped)) => {
-                                            _watcher = Some(w);
-                                            receiver = Some((rx, dropped));
-                                        }
-                                        Err(error) => {
-                                            tracing::warn!(error = %error, "更新监听目录失败");
-                                        }
-                                    }
-                                }
-                            }
+                            sync_watcher(
+                                active_config.watch.enabled,
+                                next_watch_roots,
+                                &mut watch_enabled,
+                                &mut watch_roots,
+                                &mut _watcher,
+                                &mut receiver,
+                                &scanner,
+                                &mut pending,
+                            );
                             let _ = crate::sync::save_cached(&store, &bundle);
                             if let Ok(identity) =
                                 crate::identity::Identity::load_or_create(&store, &active_config)
@@ -298,9 +382,12 @@ fn run_loop(
                             }
                             current_bundle = Some(bundle);
                             if !scan_roots.is_empty() {
-                                let summary = scanner.scan_roots(&scan_roots, false);
-                                log_summary(&summary, "策略更新扫描");
-                                scanner.flush_syslog();
+                                spawn_background_scan(
+                                    Arc::clone(&scanner),
+                                    scan_roots.clone(),
+                                    "策略更新扫描",
+                                    Arc::clone(&full_scan_running),
+                                );
                                 last_full_scan = Instant::now();
                             }
                         }
@@ -318,10 +405,13 @@ fn run_loop(
 
         if let Some(interval) = interval {
             if !scan_roots.is_empty() && last_full_scan.elapsed() >= interval {
-                tracing::info!("开始定时对账扫描");
-                let summary = scanner.scan_roots(&scan_roots, false);
-                log_summary(&summary, "定时扫描");
-                scanner.flush_syslog();
+                tracing::info!("开始定时对账扫描（后台线程）");
+                spawn_background_scan(
+                    Arc::clone(&scanner),
+                    scan_roots.clone(),
+                    "定时扫描",
+                    Arc::clone(&full_scan_running),
+                );
                 last_full_scan = Instant::now();
             }
         }
@@ -358,7 +448,7 @@ fn run_loop(
             due.sort();
             due.dedup();
             tracing::debug!(count = due.len(), "扫描落盘变更");
-            let summary = scanner.scan_paths(&due, true);
+            let summary = scanner.scan_paths(&due, false);
             if summary.new_findings > 0 {
                 log_summary(&summary, "增量扫描");
             }
@@ -391,13 +481,96 @@ fn handle_event(event: Event, scanner: &Scanner, pending: &mut HashMap<PathBuf, 
         | EventKind::Modify(ModifyKind::Name(_))
         | EventKind::Modify(ModifyKind::Any) => {
             for path in event.paths {
-                if path.is_dir() || !scanner.is_watched_path(&path) {
+                if path.is_dir() {
+                    if !scanner.is_internal_path(&path) {
+                        for entry in walkdir::WalkDir::new(&path)
+                            .follow_links(false)
+                            .max_depth(8)
+                            .into_iter()
+                            .flatten()
+                        {
+                            let p = entry.path();
+                            if entry.file_type().is_file() && scanner.is_watched_path(p) {
+                                pending.insert(p.to_path_buf(), Instant::now());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if !scanner.is_watched_path(&path) {
                     continue;
                 }
                 pending.insert(path, Instant::now());
             }
         }
         _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_watcher(
+    next_enabled: bool,
+    next_roots: Vec<PathBuf>,
+    watch_enabled: &mut bool,
+    watch_roots: &mut Vec<PathBuf>,
+    watcher: &mut Option<notify::RecommendedWatcher>,
+    receiver: &mut Option<(std::sync::mpsc::Receiver<notify::Result<Event>>, Arc<AtomicU64>)>,
+    scanner: &Scanner,
+    pending: &mut HashMap<PathBuf, Instant>,
+) {
+    if next_enabled == *watch_enabled && next_roots == *watch_roots {
+        return;
+    }
+    if let Some((rx, _)) = receiver.as_ref() {
+        while let Ok(Ok(event)) = rx.try_recv() {
+            handle_event(event, scanner, pending);
+        }
+    }
+    *watch_enabled = next_enabled;
+    *watch_roots = next_roots;
+    if !next_enabled {
+        *watcher = None;
+        *receiver = None;
+        tracing::info!("实时文件监听已关闭");
+        return;
+    }
+    match build_watcher(watch_roots) {
+        Ok((w, rx, dropped)) => {
+            *watcher = Some(w);
+            *receiver = Some((rx, dropped));
+            tracing::info!("实时文件监听已更新");
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "更新监听目录失败");
+        }
+    }
+}
+
+fn spawn_background_scan(
+    scanner: Arc<Scanner>,
+    roots: Vec<PathBuf>,
+    label: &'static str,
+    running_flag: Arc<AtomicBool>,
+) {
+    if running_flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        tracing::debug!(label, "已有全量扫描正在后台运行，跳过本次重复触发");
+        return;
+    }
+    let flag = Arc::clone(&running_flag);
+    let spawn_res = std::thread::Builder::new()
+        .name("sentinel-bg-scan".to_string())
+        .spawn(move || {
+            let summary = scanner.scan_roots(&roots, false);
+            log_summary(&summary, label);
+            scanner.flush_syslog();
+            flag.store(false, Ordering::SeqCst);
+        });
+    if let Err(error) = spawn_res {
+        running_flag.store(false, Ordering::SeqCst);
+        tracing::warn!(error = %error, label, "无法启动后台扫描线程");
     }
 }
 

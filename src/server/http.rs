@@ -187,22 +187,20 @@ fn route(request: &Request, state: &AppState) -> RouteOutcome {
     let mut cookies = Vec::new();
     let mut extra_headers = Vec::new();
     let (status, content_type, body) = match (request.method.as_str(), request.path.as_str()) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            (200, "text/html; charset=utf-8", index_html().into_bytes())
-        }
+        ("GET", "/") | ("GET", "/index.html") => (
+            200,
+            "text/html; charset=utf-8",
+            cached_index_html().as_bytes().to_vec(),
+        ),
         ("GET", "/static/app.css") => (
             200,
             "text/css; charset=utf-8",
-            APP_CSS
-                .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
-                .into_bytes(),
+            cached_app_css().as_bytes().to_vec(),
         ),
         ("GET", "/static/app.js") => (
             200,
             "application/javascript; charset=utf-8",
-            APP_JS
-                .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
-                .into_bytes(),
+            cached_app_js().as_bytes().to_vec(),
         ),
         ("GET", "/favicon.ico") => (204, "image/x-icon", Vec::new()),
         ("GET", "/api/health") => api::ok(serde_json::json!({
@@ -254,10 +252,23 @@ fn route(request: &Request, state: &AppState) -> RouteOutcome {
     }
 }
 
-fn index_html() -> String {
-    INDEX_HTML
-        .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
-        .replace("__PLATFORM__", &crate::webui::platform_label())
+fn cached_index_html() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        INDEX_HTML
+            .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
+            .replace("__PLATFORM__", &crate::webui::platform_label())
+    })
+}
+
+fn cached_app_css() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| APP_CSS.replace("__VERSION__", env!("CARGO_PKG_VERSION")))
+}
+
+fn cached_app_js() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| APP_JS.replace("__VERSION__", env!("CARGO_PKG_VERSION")))
 }
 
 fn read_request<S: Read>(stream: &mut S, remote: String) -> Result<Option<Request>, String> {
@@ -304,22 +315,42 @@ fn read_request<S: Read>(stream: &mut S, remote: String) -> Result<Option<Reques
         }
     }
 
-    let content_length = headers
-        .get("content-length")
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(0);
+    if headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        return Err("暂不支持 Transfer-Encoding: chunked".to_string());
+    }
+    let content_length = match headers.get("content-length") {
+        Some(value) => value
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "Content-Length 非法".to_string())?,
+        None => 0,
+    };
     if content_length > MAX_BODY_BYTES {
         return Err("请求体过大".to_string());
     }
-    // 不按 Content-Length 无条件预分配：先按实际读取量增长，避免
-    // “声明 4 MiB 却只发 1 字节”的空连接占住整块缓冲区。
+    // 不按 Content-Length 无条件预分配，并限制总读取时长（30 秒），防 Slowloris 慢速占槽。
     let mut body = Vec::new();
     if content_length > 0 {
         body.reserve(content_length.min(64 * 1024));
-        reader
-            .take(content_length as u64)
-            .read_to_end(&mut body)
-            .map_err(|error| format!("读取请求体失败: {error}"))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut chunk = [0u8; 8192];
+        while body.len() < content_length {
+            if std::time::Instant::now() >= deadline {
+                return Err("读取请求体超时".to_string());
+            }
+            let remaining = content_length - body.len();
+            let to_read = remaining.min(chunk.len());
+            let n = reader
+                .read(&mut chunk[..to_read])
+                .map_err(|error| format!("读取请求体失败: {error}"))?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
         if body.len() != content_length {
             return Err("请求体长度与 Content-Length 不一致".to_string());
         }

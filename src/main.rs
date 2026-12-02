@@ -60,7 +60,7 @@ fn run(cli: Cli) -> Result<()> {
                 tracing::info!("配置 watch.enabled = false，控制台不会监听落盘变更");
                 false
             } else {
-                match start_background_watch(&config) {
+                match start_background_watch(&config, config_path.clone()) {
                     Ok(()) => true,
                     Err(error) => {
                         tracing::warn!(error = %error, "后台落盘监控启动失败，控制台仍可手动扫描");
@@ -105,7 +105,7 @@ fn run(cli: Cli) -> Result<()> {
             let rules = RuleSet::build(&config.rules)?;
             let scanner = Arc::new(Scanner::new(Arc::new(config.clone()), store, rules)?);
             let notifier = Notifier::new(&config.notify);
-            watch::run(Arc::new(config), scanner, notifier)
+            watch::run_with_config_path(Arc::new(config), scanner, notifier, Some(config_path))
         }
         Command::Findings(args) => {
             let store = open_store(&config)?;
@@ -273,7 +273,7 @@ fn open_store(config: &Config) -> Result<Arc<Store>> {
 /// Spawn the filesystem watcher in a background thread so `sentinel ui` doubles
 /// as a resident monitor: files that land in the scanned directories are
 /// detected (and notified) without a separate `sentinel daemon` process.
-fn start_background_watch(config: &Config) -> Result<()> {
+fn start_background_watch(config: &Config, config_path: PathBuf) -> Result<()> {
     let config = Arc::new(config.clone());
     let store = open_store(&config)?;
     let rules = RuleSet::build(&config.rules)?;
@@ -283,7 +283,9 @@ fn start_background_watch(config: &Config) -> Result<()> {
     std::thread::Builder::new()
         .name("sentinel-watch".into())
         .spawn(move || {
-            if let Err(error) = watch::run_detached(config, scanner, notifier) {
+            if let Err(error) =
+                watch::run_detached_with_config_path(config, scanner, notifier, Some(config_path))
+            {
                 tracing::error!(error = %error, "后台落盘监控退出");
             }
         })

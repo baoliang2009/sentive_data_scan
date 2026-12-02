@@ -116,10 +116,14 @@ pub fn discover(service: &str, timeout: Duration) -> Result<Option<DiscoveredSer
         match receiver.recv_timeout(wait) {
             Ok(ServiceEvent::ServiceResolved(info)) => {
                 if let Some(server) = from_service_info(&info) {
-                    // IPv4 优先；若已有 IPv4 结果就不再等 IPv6。
-                    let has_v4 = server.addresses.iter().any(IpAddr::is_ipv4);
+                    // 只有拿到真正可用的非回环 IPv4 地址时才提前结束等待；
+                    // 避免仅因存在 127.0.0.1 就过早退出，导致最终选到不可达的 IPv6。
+                    let has_usable_v4 = server
+                        .addresses
+                        .iter()
+                        .any(|addr| addr.is_ipv4() && is_usable_address(addr));
                     best = Some(server);
-                    if has_v4 {
+                    if has_usable_v4 {
                         break;
                     }
                 }
@@ -236,12 +240,19 @@ fn from_service_info(info: &mdns_sd::ResolvedService) -> Option<DiscoveredServer
     candidates.retain(|addr| !addr.is_unspecified());
     candidates.sort_by_key(|addr| address_rank(*addr));
     candidates.dedup();
-    // 优先取跨机可用地址；若整张网卡只有链路本地/回环（例如纯离线实验室），
-    // 再退回任意可用地址，避免“发现到了却报没有地址”。
+    // 优先取跨机可用的 IPv4/IPv6；若只有回环 IPv4（例如本机同机调试且服务端
+    // 只监听 0.0.0.0），优先选回环 IPv4 而非不可达的 IPv6。
     let chosen = candidates
         .iter()
         .copied()
-        .find(is_usable_address)
+        .find(|addr| addr.is_ipv4() && is_usable_address(addr))
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|addr| addr.is_ipv4() && !addr.is_unspecified())
+        })
+        .or_else(|| candidates.iter().copied().find(is_usable_address))
         .or_else(|| candidates.first().copied())?;
     let endpoint = match chosen {
         IpAddr::V4(addr) => format!("{addr}:{port}"),
@@ -287,21 +298,20 @@ fn is_usable_address(addr: &IpAddr) -> bool {
     }
 }
 
-/// 排序权重：局域网 IPv4 最优先，其次其他 IPv4，再到 IPv6。
+/// 排序权重：常规局域网 IPv4（192.168/10）最优先，其次 172.16-31（常为虚拟网卡），再到公网 IPv4，最后 IPv6。
 fn address_rank(addr: IpAddr) -> u8 {
     match addr {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
-            let private = octets[0] == 10
-                || (octets[0] == 172 && (16..=31).contains(&octets[1]))
-                || (octets[0] == 192 && octets[1] == 168);
-            if private {
+            if octets[0] == 192 && octets[1] == 168 || octets[0] == 10 {
                 0
-            } else {
+            } else if octets[0] == 172 && (16..=31).contains(&octets[1]) {
                 1
+            } else {
+                2
             }
         }
-        IpAddr::V6(_) => 2,
+        IpAddr::V6(_) => 3,
     }
 }
 
@@ -376,7 +386,38 @@ fn sanitize_dns_label(value: &str) -> String {
 
 /// 生成一个稳定且可读的实例名，便于在同一网段多台服务端时区分。
 pub fn default_instance_name() -> String {
-    format!("DataSentinel-{}", local_hostname())
+    let label = local_hostname();
+    if label == "localhost" {
+        if let Some(raw) = raw_hostname() {
+            if !raw.eq_ignore_ascii_case("localhost") {
+                let mut hash: u32 = 0x811c_9dc5;
+                for b in raw.as_bytes() {
+                    hash ^= u32::from(*b);
+                    hash = hash.wrapping_mul(0x0100_0193);
+                }
+                return format!("DataSentinel-host-{hash:06x}");
+            }
+        }
+    }
+    format!("DataSentinel-{label}")
+}
+
+fn raw_hostname() -> Option<String> {
+    #[cfg(windows)]
+    let candidates = { vec![std::env::var("COMPUTERNAME").ok()] };
+    #[cfg(not(windows))]
+    let candidates = {
+        vec![
+            std::env::var("HOSTNAME").ok(),
+            std::fs::read_to_string("/etc/hostname").ok(),
+            command_hostname(),
+        ]
+    };
+    candidates
+        .into_iter()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
 }
 
 /// 进程级单例：扫描路径上只能有一个缓存，否则每个 Scanner 都会各自发查询。

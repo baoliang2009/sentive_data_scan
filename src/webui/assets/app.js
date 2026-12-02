@@ -698,6 +698,7 @@
   function renderFindingsPage() {
     var filters = state.findings.filters;
     var html =
+      '<section class="card">' +
       '<div class="toolbar">' +
       '<div class="search">' +
       ICON.search +
@@ -728,7 +729,7 @@
       '<button class="btn btn-sm btn-danger" data-action="ack-all">全部确认</button>' +
       '</div>' +
       '<div id="selection-slot"></div>' +
-      '<section class="card"><div class="table-wrap findings-table-wrap"><table>' +
+      '<div class="table-wrap findings-table-wrap"><table>' +
       '<thead><tr>' +
       '<th style="width:34px"><input type="checkbox" id="select-all" title="全选当前页"></th>' +
       '<th style="width:72px">级别</th><th>规则</th><th>文件</th><th>脱敏值</th>' +
@@ -782,10 +783,11 @@
     return rows;
   }
 
-  function findingsQuery() {
+  function findingsQuery(offset) {
     var filters = state.findings.filters;
     var params = [
-      'limit=' + state.findings.limit,
+      'limit=100',
+      'offset=' + (offset || 0),
       'ack=' + encodeURIComponent(filters.ack),
       'severity=' + encodeURIComponent(filters.severity),
       'category=' + encodeURIComponent(filters.category)
@@ -799,7 +801,7 @@
     findings.selected = {};
     findings.selectedCount = 0;
     renderSelectionBar();
-    return api('/api/findings?' + findingsQuery()).then(function (data) {
+    return api('/api/findings?' + findingsQuery(0)).then(function (data) {
       findings.items = data.items || [];
       findings.counts = data.counts || {};
       findings.total = data.total || 0;
@@ -812,9 +814,9 @@
 
   function loadMoreFindings() {
     var findings = state.findings;
-    findings.limit += 100;
-    api('/api/findings?' + findingsQuery()).then(function (data) {
-      findings.items = data.items || [];
+    var offset = findings.items ? findings.items.length : 0;
+    api('/api/findings?' + findingsQuery(offset)).then(function (data) {
+      findings.items = (findings.items || []).concat(data.items || []);
       findings.total = data.total || 0;
       findings.hasMore = !!data.has_more;
       renderFindingsRows();
@@ -1180,7 +1182,7 @@
           '<div class="chips">' +
             (rootChips || '<span class="small muted">未找到可用目录</span>') +
             '<button class="btn btn-sm" data-action="add-root">添加目录</button>' +
-            (!rootsAuto
+            (!rootsAuto || state.rootsDirty
               ? '<button class="btn btn-sm btn-primary" data-action="save-roots">保存</button>'
               : '') +
             '</div>',
@@ -1572,6 +1574,7 @@
   function saveRoots() {
     api('/api/settings', { method: 'POST', body: { scan: { roots: state.draftRoots || [] } } })
       .then(function () {
+        state.rootsDirty = false;
         toast('扫描目录已保存，下次扫描生效');
         return loadSettingsView();
       })
@@ -2040,6 +2043,7 @@
           if (state.draftRoots.indexOf(path) < 0) state.draftRoots.push(path);
           state.settings.scan.roots = state.draftRoots.slice();
           state.settings.scan.roots_auto = false;
+          state.rootsDirty = true;
           $('#view').innerHTML = settingsHtml();
         });
         break;
@@ -2048,6 +2052,7 @@
         state.draftRoots.splice(index, 1);
         state.settings.scan.roots = state.draftRoots.slice();
         state.settings.scan.roots_auto = state.draftRoots.length === 0;
+        state.rootsDirty = true;
         $('#view').innerHTML = settingsHtml();
         break;
       }

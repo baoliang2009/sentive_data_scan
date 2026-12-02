@@ -225,9 +225,8 @@ fn send_desktop(
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = sound;
         let _ = macos_mode;
-        send_windows(&title, &body, severity)
+        send_windows(&title, &body, severity, sound)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -316,6 +315,13 @@ fn escape_applescript(value: &str) -> String {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn send_linux(title: &str, body: &str, severity: Severity) -> Result<()> {
+    let has_gui = ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]
+        .iter()
+        .any(|var| std::env::var_os(var).is_some_and(|val| !val.is_empty()));
+    if !has_gui {
+        tracing::debug!("当前无图形或桌面会话环境变量，已跳过桌面通知");
+        return Ok(());
+    }
     let urgency = match severity {
         Severity::Critical | Severity::High => "critical",
         Severity::Medium => "normal",
@@ -373,9 +379,10 @@ fn send_linux(title: &str, body: &str, severity: Severity) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn send_windows(title: &str, body: &str, severity: Severity) -> Result<()> {
+fn send_windows(title: &str, body: &str, severity: Severity, sound: bool) -> Result<()> {
     let xml_title = xml_escape(title);
     let xml_body = xml_escape(body);
+    let audio_xml = if sound { "" } else { "<audio silent=\"true\"/>" };
     let script = format!(
         r#"$ErrorActionPreference = 'Stop'
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
@@ -383,63 +390,42 @@ fn send_windows(title: &str, body: &str, severity: Severity) -> Result<()> {
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
 $AppId = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\WindowsPowerShell\v1.0\powershell.exe'
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>')
+$xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual>{}</toast>')
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($AppId).Show($toast)
 "#,
         xml_title.replace('\'', "''"),
-        xml_body.replace('\'', "''")
+        xml_body.replace('\'', "''"),
+        audio_xml
     );
 
-    // Use -EncodedCommand instead of writing a temporary .ps1 and calling
-    // -File: enterprise Group Policy can forbid script files even with
-    // -ExecutionPolicy Bypass, and Windows PowerShell 5.1 would also decode a
-    // BOM-less script with the ANSI code page (mojibake / invalid toast XML).
-    // An encoded UTF-16LE command avoids both problems and leaves no temp file
-    // for antivirus software to flag.
     let encoded = encode_powershell_command(&script);
-    let output = {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: the toast is rendered by the shell, so the helper
-        // PowerShell process must never flash a console window (or print its
-        // errors into the parent console) on screen.
-        std::process::Command::new(powershell_path())
-            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
-            .arg(&encoded)
-            .creation_flags(0x0800_0000)
-            .output()
-    };
-
-    match output {
-        Ok(output) if output.status.success() => Ok(()),
-        other => {
-            match &other {
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    tracing::warn!(
-                        status = %output.status,
-                        stderr = %stderr.trim(),
-                        "PowerShell Toast 发送失败，尝试 msg 降级"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(error = %error, "无法启动 PowerShell，尝试 msg 降级");
-                }
-            }
-            // Fallback for Windows editions where WinRT toast is unavailable.
-            let _ = severity;
+    let title_owned = title.to_string();
+    let body_owned = body.to_string();
+    let _ = severity;
+    // 在独立线程异步拉起 PowerShell Toast，避免阻塞扫描与文件监控热路径。
+    let _ = std::thread::Builder::new()
+        .name("sentinel-win-toast".to_string())
+        .spawn(move || {
             use std::os::windows::process::CommandExt;
-            let status = std::process::Command::new("msg")
-                .arg("*")
-                .arg(format!("{title}\n{body}"))
+            let output = std::process::Command::new(powershell_path())
+                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+                .arg(&encoded)
                 .creation_flags(0x0800_0000)
-                .status();
-            match status {
-                Ok(status) if status.success() => Ok(()),
-                _ => bail!("Windows Toast 与 msg 通知均失败"),
+                .output();
+            match output {
+                Ok(output) if output.status.success() => {}
+                other => {
+                    tracing::debug!(?other, "Windows PowerShell Toast 发送失败，尝试 msg 降级");
+                    let _ = std::process::Command::new("msg")
+                        .arg("*")
+                        .arg(format!("{title_owned}\n{body_owned}"))
+                        .creation_flags(0x0800_0000)
+                        .status();
+                }
             }
-        }
-    }
+        });
+    Ok(())
 }
 
 /// Prefer the absolute path of Windows PowerShell: a trimmed `PATH` (for

@@ -68,14 +68,7 @@ pub fn handle(request: &Request, ctx: &AppContext) -> Response {
 // ---------------------------------------------------------------- overview --
 
 fn effective_config_with_sync(config: &Config, store: &Store) -> Config {
-    let bundle = crate::sync::fetch_policy(config)
-        .ok()
-        .flatten()
-        .inspect(|b| {
-            let _ = crate::sync::save_cached(store, b);
-        })
-        .or_else(|| crate::sync::load_cached(store));
-    match bundle {
+    match crate::sync::load_cached(store) {
         Some(b) => crate::sync::apply_bundle(config, &b),
         None => config.clone(),
     }
@@ -243,31 +236,11 @@ fn findings(ctx: &AppContext, request: &Request) -> Response {
         Ok(store) => store,
         Err(error) => return fail(error),
     };
-    let include_acknowledged = ack != "open";
-    let all = match store.recent_findings(None, 5000, include_acknowledged) {
-        Ok(all) => all,
-        Err(error) => return fail(error),
-    };
-
-    let filtered: Vec<&StoredFinding> = all
-        .iter()
-        .filter(|item| match ack.as_str() {
-            "acked" => item.acknowledged,
-            "open" => !item.acknowledged,
-            _ => true,
-        })
-        .filter(|item| category == "all" || category.is_empty() || item.category == category)
-        .filter(|item| {
-            if query.is_empty() {
-                return true;
-            }
-            let label = category_label(&item.category).to_lowercase();
-            item.path.to_lowercase().contains(&query)
-                || item.rule_name.to_lowercase().contains(&query)
-                || item.masked.to_lowercase().contains(&query)
-                || label.contains(&query)
-        })
-        .collect();
+    let (selected_items, total, raw_counts) =
+        match store.query_findings_page(&ack, &category, &severity, &query, limit, offset) {
+            Ok(res) => res,
+            Err(error) => return fail(error),
+        };
 
     let mut counts = Map::new();
     for level in [
@@ -277,33 +250,11 @@ fn findings(ctx: &AppContext, request: &Request) -> Response {
         Severity::Low,
         Severity::Info,
     ] {
-        let count = filtered
-            .iter()
-            .filter(|item| item.severity == level)
-            .count();
+        let count = raw_counts.get(level.as_str()).copied().unwrap_or(0);
         counts.insert(level.as_str().to_string(), json!(count));
     }
 
-    let selected: Vec<&StoredFinding> = if severity == "all" || severity.is_empty() {
-        filtered.clone()
-    } else {
-        match severity.parse::<Severity>() {
-            Ok(level) => filtered
-                .iter()
-                .copied()
-                .filter(|item| item.severity == level)
-                .collect(),
-            Err(_) => filtered.clone(),
-        }
-    };
-
-    let total = selected.len();
-    let items: Vec<Value> = selected
-        .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|item| finding_json(item))
-        .collect();
+    let items: Vec<Value> = selected_items.iter().map(finding_json).collect();
 
     ok(json!({
         "items": items,

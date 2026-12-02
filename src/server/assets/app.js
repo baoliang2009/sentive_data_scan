@@ -194,9 +194,15 @@
       });
   });
 
+  var overviewTimer = null;
+
   var logoutBtn = $('#logout-btn');
   if (logoutBtn) {
     logoutBtn.addEventListener('click', function () {
+      if (overviewTimer) {
+        clearInterval(overviewTimer);
+        overviewTimer = null;
+      }
       api('/api/logout', { method: 'POST' }).finally(function () {
         showLogin();
       });
@@ -248,8 +254,11 @@
       ];
       var statHtml = stats
         .map(function (item) {
+          var isAlert = item.cls === 'critical' && Number(item.value) > 0;
           return (
-            '<div class="stat-card"><div class="stat-label">' +
+            '<div class="stat-card' +
+            (isAlert ? ' alert' : '') +
+            '"><div class="stat-label">' +
             esc(item.label) +
             '</div><div class="stat-value ' +
             (item.cls || '') +
@@ -263,22 +272,18 @@
         .join('');
 
       var ingest = data.ingest || {};
-      var cards =
-        '<section class="card"><div class="card-head"><div><h2>接入概况</h2>' +
-        '<div class="small muted" style="margin-top:2px">syslog 接收：报文 ' +
+      var ingestStrip =
+        '<div class="ingest-strip"><div><strong>syslog 接入通道</strong> · 实时接收终端脱敏告警</div>' +
+        '<div class="ingest-metrics"><span>报文 <strong>' +
         num(ingest.packets) +
-        ' · 入库 ' +
+        '</strong></span><span>入库 <strong>' +
         num(ingest.accepted) +
-        ' · 丢弃 ' +
+        '</strong></span><span>丢弃 <strong>' +
         num(ingest.rejected) +
-        '</div></div></div><div class="stat-grid">' +
-        statHtml +
-        '</div></section>';
-
-      cards += categoryBars(data.by_category, '敏感数据类型分布');
+        '</strong></span></div></div>';
 
       var rules = data.top_rules || [];
-      cards +=
+      var topRulesCard =
         '<section class="card"><div class="card-head"><div><h2>高频规则</h2>' +
         '<div class="small muted" style="margin-top:2px">命中次数最多的检测规则</div></div></div>' +
         (rules.length
@@ -299,6 +304,18 @@
             '</tbody></table></div>'
           : '<div class="empty">暂无告警数据</div>') +
         '</section>';
+
+      var cards =
+        '<div class="stack">' +
+        '<section class="stat-grid">' +
+        statHtml +
+        '</section>' +
+        ingestStrip +
+        '<div class="split">' +
+        categoryBars(data.by_category, '敏感数据类型分布') +
+        topRulesCard +
+        '</div>' +
+        '</div>';
 
       $('#view').innerHTML = cards;
       setNavCount(data.events);
@@ -689,36 +706,39 @@
       .map(function (rule) {
         var off = disabled.indexOf(rule.id) >= 0;
         return (
-          '<div class="rule-card' +
-          (off ? ' disabled' : '') +
-          '">' +
-          '<div class="rule-head">' +
-          '<label class="switch"><input type="checkbox" data-builtin="' +
+          '<tr' +
+          (off ? ' style="opacity:0.6"' : '') +
+          '>' +
+          '<td><label class="switch"><input type="checkbox" data-builtin="' +
           esc(rule.id) +
           '"' +
           (off ? '' : ' checked') +
-          '><span></span></label>' +
-          '<strong>' +
+          '><span></span></label></td>' +
+          '<td><strong>' +
           esc(rule.name) +
           '</strong>' +
-          sevBadge(rule.severity) +
-          '<span class="pill">' +
-          esc(categoryLabel(rule.category)) +
-          '</span>' +
-          '<span class="rule-id">' +
-          esc(rule.id) +
-          '</span>' +
-          '</div>' +
-          '<div class="small muted">' +
-          esc(rule.description || '') +
-          '</div>' +
-          '<div class="rule-pattern">' +
-          esc(rule.pattern) +
-          '</div>' +
-          (rule.validators && rule.validators !== 'none'
-            ? '<div class="small muted">校验器：<code>' + esc(rule.validators) + '</code></div>'
+          (rule.description
+            ? '<div class="cell-sub" style="margin-top:2px">' + esc(rule.description) + '</div>'
             : '') +
-          '</div>'
+          '</td>' +
+          '<td class="cell-mono">' +
+          esc(rule.id) +
+          '</td>' +
+          '<td>' +
+          sevBadge(rule.severity) +
+          '</td>' +
+          '<td><span class="pill">' +
+          esc(categoryLabel(rule.category)) +
+          '</span></td>' +
+          '<td class="cell-mono">' +
+          esc(rule.validators && rule.validators !== 'none' ? rule.validators : '—') +
+          '</td>' +
+          '<td><div class="rule-pattern-inline" title="' +
+          esc(rule.pattern) +
+          '">' +
+          esc(rule.pattern) +
+          '</div></td>' +
+          '</tr>'
         );
       })
       .join('');
@@ -821,8 +841,9 @@
       '</div></div></section>';
 
     return (
+      '<div class="stack">' +
       policyCard +
-      '<section class="card"><div class="card-head"><div><h2>当前规则 v' +
+      '<section class="card"><div class="card-head"><div><h2>内置规则清单 v' +
       esc(current.revision || 0) +
       '</h2><div class="small muted" style="margin-top:2px">' +
       num(current.rule_count) +
@@ -833,9 +854,11 @@
       '<button class="btn btn-sm" data-action="add-rule">新增自定义规则</button>' +
       '<button class="btn btn-sm btn-primary" data-action="publish-rules">发布</button>' +
       '</div></div>' +
-      '<div style="padding:16px;display:grid;gap:12px">' +
+      '<div class="table-wrap"><table class="grid"><thead><tr>' +
+      '<th style="width:58px">启用</th><th>规则名称</th><th>规则 ID</th><th>级别</th><th>分类</th><th>校验器</th><th>匹配模式</th>' +
+      '</tr></thead><tbody>' +
       builtinRows +
-      '</div></section>' +
+      '</tbody></table></div></section>' +
       '<section class="card"><div class="card-head"><div><h2>自定义规则</h2>' +
       '<div class="small muted" style="margin-top:2px">服务端下发后，所有客户端自动应用</div></div></div>' +
       '<div style="padding:16px;display:grid;gap:12px">' +
@@ -845,11 +868,12 @@
       '<div class="small muted" style="margin-top:2px">回滚会生成新版本，历史不会被删除</div></div></div>' +
       (historyRows
         ? '<div class="table-wrap"><table class="grid"><thead><tr><th>版本</th><th>说明</th>' +
-          '<th>规则数</th><th>发布时间</th><th></th></tr></thead><tbody>' +
+          '<th>规则数</th><th>发布时间</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
           historyRows +
           '</tbody></table></div>'
         : '<div class="empty">尚无版本记录</div>') +
-      '</section>'
+      '</section>' +
+      '</div>'
     );
   }
 
@@ -900,9 +924,11 @@
   }
 
   function publishRules(config, note, policy) {
+    var payload = { rules: config, note: note || '' };
+    if (policy) payload.policy = policy;
     return api('/api/rules', {
       method: 'POST',
-      body: { rules: config, policy: policy || currentPolicyConfig(), note: note || '' }
+      body: payload
     })
       .then(function (result) {
         toast('已发布策略 v' + result.revision + '（' + result.rule_count + ' 条规则）');
@@ -1415,7 +1441,9 @@
         api('/api/whitelist', { method: 'POST', body: { kind: wlKind, value: wlValue } })
           .then(function (res) {
             closeModal();
+            state.rules = null;
             toast('已加入白名单并发布 v' + res.revision);
+            if (state.route === 'rules') return loadRules();
           })
           .catch(showError);
         break;
@@ -1482,7 +1510,8 @@
 
   function boot() {
     renderRoute();
-    setInterval(function () {
+    if (overviewTimer) clearInterval(overviewTimer);
+    overviewTimer = setInterval(function () {
       if (state.route === 'overview') {
         loadOverview().catch(function () {});
       }

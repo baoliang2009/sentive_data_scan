@@ -174,19 +174,6 @@ impl Store {
         &self,
         within: Option<&[PathBuf]>,
     ) -> Result<HashMap<String, FileState>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT path, size, mtime FROM files")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                FileState {
-                    size: row.get::<_, i64>(1)?.max(0) as u64,
-                    mtime: row.get::<_, i64>(2)?,
-                },
-            ))
-        })?;
-        let mut states = HashMap::new();
-        // 预先把根目录转成“带分隔符的前缀”，避免每个文件都重新拼一次字符串。
         let prefixes: Option<Vec<String>> = within.map(|roots| {
             roots
                 .iter()
@@ -199,15 +186,54 @@ impl Store {
                 })
                 .collect()
         });
-        for row in rows {
-            let (path, state) = row?;
-            if let Some(prefixes) = &prefixes {
-                let matches = prefixes.iter().any(|prefix| path.starts_with(prefix));
-                if !matches {
-                    continue;
-                }
+        if prefixes.as_ref().is_some_and(|p| p.is_empty()) {
+            return Ok(HashMap::new());
+        }
+
+        let conn = self.conn()?;
+        let mut states = HashMap::new();
+        if let Some(prefixes) = &prefixes {
+            let mut clauses = Vec::with_capacity(prefixes.len());
+            let mut params_vec: Vec<String> = Vec::with_capacity(prefixes.len());
+            for (idx, prefix) in prefixes.iter().enumerate() {
+                clauses.push(format!("path LIKE ?{} ESCAPE '\\'", idx + 1));
+                params_vec.push(format!("{}%", escape_like(prefix)));
             }
-            states.insert(path, state);
+            let sql = format!(
+                "SELECT path, size, mtime FROM files WHERE {}",
+                clauses.join(" OR ")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params_refs: Vec<&dyn rusqlite::ToSql> =
+                params_vec.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(params_refs.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    FileState {
+                        size: row.get::<_, i64>(1)?.max(0) as u64,
+                        mtime: row.get::<_, i64>(2)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (path, state) = row?;
+                states.insert(path, state);
+            }
+        } else {
+            let mut stmt = conn.prepare("SELECT path, size, mtime FROM files")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    FileState {
+                        size: row.get::<_, i64>(1)?.max(0) as u64,
+                        mtime: row.get::<_, i64>(2)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (path, state) = row?;
+                states.insert(path, state);
+            }
         }
         Ok(states)
     }
@@ -345,6 +371,103 @@ impl Store {
         .optional()
         .unwrap_or(None)
         .unwrap_or(false)
+    }
+
+    pub fn query_findings_page(
+        &self,
+        ack: &str,
+        category: &str,
+        severity: &str,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<StoredFinding>, usize, HashMap<String, usize>)> {
+        let conn = self.conn()?;
+        let mut base_clauses: Vec<String> = Vec::new();
+        let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
+
+        match ack {
+            "acked" => base_clauses.push("acknowledged = 1".to_string()),
+            "open" => base_clauses.push("acknowledged = 0".to_string()),
+            _ => {}
+        }
+        if category != "all" && !category.is_empty() {
+            base_params.push(category.to_string().into());
+            base_clauses.push(format!("category = ?{}", base_params.len()));
+        }
+        let q = query.trim();
+        if !q.is_empty() {
+            let pat = format!("%{}%", escape_like(q));
+            base_params.push(pat.into());
+            let idx = base_params.len();
+            base_clauses.push(format!(
+                "(path LIKE ?{idx} ESCAPE '\\' OR rule_name LIKE ?{idx} ESCAPE '\\' OR masked LIKE ?{idx} ESCAPE '\\' OR category LIKE ?{idx} ESCAPE '\\')"
+            ));
+        }
+
+        let base_where = if base_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", base_clauses.join(" AND "))
+        };
+
+        // 先按筛选条件统计各严重级别数量
+        let count_sql = format!(
+            "SELECT severity, COUNT(*) FROM findings {base_where} GROUP BY severity"
+        );
+        let mut count_stmt = conn.prepare(&count_sql)?;
+        let base_refs: Vec<&dyn rusqlite::ToSql> =
+            base_params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let mut counts = HashMap::new();
+        let count_rows = count_stmt.query_map(base_refs.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as usize))
+        })?;
+        for row in count_rows {
+            let (sev, cnt) = row?;
+            counts.insert(sev, cnt);
+        }
+
+        let mut page_clauses = base_clauses;
+        let mut page_params = base_params;
+        if severity != "all" && !severity.is_empty() {
+            if let Ok(level) = severity.parse::<Severity>() {
+                page_params.push(level.as_str().to_string().into());
+                page_clauses.push(format!("severity = ?{}", page_params.len()));
+            }
+        }
+        let page_where = if page_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", page_clauses.join(" AND "))
+        };
+
+        let total_sql = format!("SELECT COUNT(*) FROM findings {page_where}");
+        let page_refs: Vec<&dyn rusqlite::ToSql> =
+            page_params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let total: usize = conn
+            .query_row(&total_sql, page_refs.as_slice(), |row| {
+                Ok(row.get::<_, i64>(0)?.max(0) as usize)
+            })?;
+
+        page_params.push((limit as i64).into());
+        let lim_idx = page_params.len();
+        page_params.push((offset as i64).into());
+        let off_idx = page_params.len();
+        let page_sql = format!(
+            "SELECT id, path, rule_id, rule_name, category, severity, masked, line, snippet, detected_at, acknowledged
+             FROM findings {page_where}
+             ORDER BY detected_at DESC, id DESC
+             LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+        );
+        let mut page_stmt = conn.prepare(&page_sql)?;
+        let full_refs: Vec<&dyn rusqlite::ToSql> =
+            page_params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let rows = page_stmt.query_map(full_refs.as_slice(), map_finding)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok((items, total, counts))
     }
 
     pub fn recent_findings(
@@ -597,6 +720,17 @@ impl Store {
 /// so a concurrent writer makes it fail with `SQLITE_BUSY` even though the file
 /// is already in WAL mode. We therefore only touch the mode when it differs and
 /// retry a few times before giving up.
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn open_connection(path: &Path) -> Result<Connection> {
     let mut attempt = 0u32;
     loop {

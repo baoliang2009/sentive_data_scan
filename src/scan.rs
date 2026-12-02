@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use rayon::ThreadPool;
 use walkdir::{DirEntry, WalkDir};
@@ -658,7 +658,7 @@ impl PathFilter {
                 "lost+found",
             ]
             .iter()
-            .map(|name| name.to_string())
+            .map(|name| name.to_ascii_lowercase())
             .collect()
         } else {
             HashSet::new()
@@ -774,7 +774,7 @@ impl PathFilter {
                 }
             }
             if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                if self.exclude_names.contains(name) {
+                if self.exclude_names.contains(&name.to_ascii_lowercase()) {
                     return false;
                 }
             }
@@ -792,7 +792,11 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet> {
         if pattern.is_empty() {
             continue;
         }
-        builder.add(Glob::new(pattern).with_context(|| format!("无效的 glob 规则: {pattern}"))?);
+        let glob = globset::GlobBuilder::new(pattern)
+            .case_insensitive(cfg!(windows))
+            .build()
+            .with_context(|| format!("无效的 glob 规则: {pattern}"))?;
+        builder.add(glob);
     }
     builder.build().context("编译 glob 规则失败")
 }

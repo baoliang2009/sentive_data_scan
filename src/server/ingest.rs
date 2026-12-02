@@ -181,7 +181,14 @@ pub fn parse_message(message: &str) -> Result<Payload> {
     };
     let value: serde_json::Value = serde_json::from_str(json).context("JSON 载荷无法解析")?;
     if value.get("findings").is_some() {
-        let batch: IncomingBatch = serde_json::from_value(value).context("批量上报结构不合法")?;
+        let mut batch: IncomingBatch =
+            serde_json::from_value(value).context("批量上报结构不合法")?;
+        batch
+            .findings
+            .retain(|item| !item.rule_id.trim().is_empty());
+        if batch.findings.is_empty() {
+            return Ok(Payload::Ignored);
+        }
         return Ok(Payload::Findings(Box::new(batch)));
     }
     // 心跳必须在单条告警之前判断：它同样没有 findings，但带 event=heartbeat。
@@ -421,6 +428,10 @@ fn allowed(ip: IpAddr, cidrs: &[String]) -> bool {
 }
 
 pub fn match_cidr(ip: IpAddr, cidr: &str) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    };
     let (network, prefix) = match cidr.split_once('/') {
         Some((network, prefix)) => (network, prefix.parse::<u8>().ok()),
         None => (cidr, None),

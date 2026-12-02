@@ -490,6 +490,10 @@ impl ServerStore {
             "DELETE FROM agent_rule_state WHERE agent_id = ?1",
             params![agent_id],
         )?;
+        tx.execute(
+            "DELETE FROM agent_commands WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
         tx.execute("DELETE FROM agents WHERE id = ?1", params![agent_id])?;
         tx.commit()?;
         Ok(())
@@ -536,10 +540,17 @@ impl ServerStore {
         }
         if !filter.q.trim().is_empty() {
             clauses.push(
-                "(masked LIKE ? OR matched LIKE ? OR file_name LIKE ? OR path LIKE ? OR snippet LIKE ? OR rule_name LIKE ? OR hostname LIKE ? OR username LIKE ?)"
+                "(masked LIKE ? ESCAPE '\\' OR matched LIKE ? ESCAPE '\\' OR file_name LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR snippet LIKE ? ESCAPE '\\' OR rule_name LIKE ? ESCAPE '\\' OR hostname LIKE ? ESCAPE '\\' OR username LIKE ? ESCAPE '\\')"
                     .to_string(),
             );
-            let pattern = format!("%{}%", filter.q.trim());
+            let mut escaped = String::with_capacity(filter.q.trim().len());
+            for ch in filter.q.trim().chars() {
+                if matches!(ch, '\\' | '%' | '_') {
+                    escaped.push('\\');
+                }
+                escaped.push(ch);
+            }
+            let pattern = format!("%{escaped}%");
             for _ in 0..8 {
                 args.push(Box::new(pattern.clone()));
             }
@@ -812,10 +823,12 @@ impl ServerStore {
                 [],
             )?;
         }
-        let _ = tx.execute(
+        if let Err(error) = tx.execute(
             "DELETE FROM agent_commands WHERE status != 'pending' AND updated_at < ?1",
             params![cutoff_ts],
-        );
+        ) {
+            tracing::warn!(error = %error, "清理历史远程指令失败");
+        }
         tx.commit()?;
 
         Ok(PurgeReport {
