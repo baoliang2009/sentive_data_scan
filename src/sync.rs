@@ -204,46 +204,101 @@ pub fn ack_command(
     Ok(())
 }
 
-/// 拉取并安全执行服务端下发的远程删除文件指令。
-pub fn process_remote_commands(base_config: &Config, active_config: &Config, store: &Store) {
+/// 远程控制指令执行后的进程控制信号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteControlSignal {
+    Continue,
+    Stop,
+    Uninstall,
+}
+
+/// 拉取并安全执行服务端下发的远程指令（删除敏感文件 / 停止 / 卸载）。
+pub fn process_remote_commands(
+    base_config: &Config,
+    active_config: &Config,
+    store: &Store,
+) -> RemoteControlSignal {
     let Ok(identity) = Identity::load_or_create(store, active_config) else {
-        return;
+        return RemoteControlSignal::Continue;
     };
     let commands = match fetch_commands(base_config, &identity) {
         Ok(items) => items,
         Err(error) => {
             tracing::warn!(error = %error, "拉取服务端远程指令失败");
-            return;
+            return RemoteControlSignal::Continue;
         }
     };
+    let mut signal = RemoteControlSignal::Continue;
     for cmd in commands {
-        if cmd.action != "delete_file" {
-            let _ = ack_command(
-                base_config,
-                &identity,
-                cmd.id,
-                "failed",
-                &format!("不支持的指令: {}", cmd.action),
-            );
-            continue;
-        }
-        match safe_delete_file(active_config, store, &cmd.target_path) {
-            Ok(msg) => {
-                tracing::info!(path = %cmd.target_path, "已根据服务端指令删除敏感文件");
-                let _ = ack_command(base_config, &identity, cmd.id, "done", &msg);
+        match cmd.action.as_str() {
+            "delete_file" => match safe_delete_file(active_config, store, &cmd.target_path) {
+                Ok(msg) => {
+                    tracing::info!(path = %cmd.target_path, "已根据服务端指令删除敏感文件");
+                    let _ = ack_command(base_config, &identity, cmd.id, "done", &msg);
+                }
+                Err(error) => {
+                    tracing::warn!(path = %cmd.target_path, error = %error, "执行服务端删除文件指令失败");
+                    let _ = ack_command(
+                        base_config,
+                        &identity,
+                        cmd.id,
+                        "failed",
+                        &format!("{error:#}"),
+                    );
+                }
+            },
+            "stop" => {
+                tracing::info!("收到服务端停止指令，正在回执并优雅退出");
+                let _ = ack_command(
+                    base_config,
+                    &identity,
+                    cmd.id,
+                    "done",
+                    "客户端已接收停止指令，正在退出",
+                );
+                signal = RemoteControlSignal::Stop;
             }
-            Err(error) => {
-                tracing::warn!(path = %cmd.target_path, error = %error, "执行服务端删除文件指令失败");
+            "uninstall" => {
+                tracing::warn!("收到服务端卸载指令，正在移除开机自启并清理本地数据");
+                let uninstall_msg = match crate::autostart::uninstall() {
+                    Ok(()) => "已移除开机自启并清理本地数据，客户端即将退出".to_string(),
+                    Err(error) => {
+                        tracing::warn!(error = %error, "移除开机自启失败");
+                        format!("移除开机自启出现警告（{error:#}），已触发客户端退出")
+                    }
+                };
+                let _ = ack_command(base_config, &identity, cmd.id, "done", &uninstall_msg);
+                cleanup_local_installation(active_config);
+                signal = RemoteControlSignal::Uninstall;
+            }
+            other => {
                 let _ = ack_command(
                     base_config,
                     &identity,
                     cmd.id,
                     "failed",
-                    &format!("{error:#}"),
+                    &format!("不支持的指令: {other}"),
                 );
             }
         }
+        if signal != RemoteControlSignal::Continue {
+            break;
+        }
     }
+    signal
+}
+
+fn cleanup_local_installation(config: &Config) {
+    let db = config.database_path();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut s = db.as_os_str().to_os_string();
+        s.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(s));
+    }
+    let _ = std::fs::remove_dir_all(config.reports_dir());
+    let _ = std::fs::remove_dir_all(config.logs_dir());
+    let cfg_dir = crate::config::config_dir();
+    let _ = std::fs::remove_file(cfg_dir.join("config.toml"));
 }
 
 fn safe_delete_file(config: &Config, store: &Store, raw_path: &str) -> Result<String> {

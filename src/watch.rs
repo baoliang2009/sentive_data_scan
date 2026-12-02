@@ -220,8 +220,13 @@ fn run_loop(
         tracing::info!("当前未配置扫描目录，等待服务端下发策略");
     }
 
-    // 启动时即检查是否有待执行的远程指令（如删除敏感文件）
-    crate::sync::process_remote_commands(&base_config, &active_config, &store);
+    // 启动时即检查是否有待执行的远程指令（如删除敏感文件 / 停止 / 卸载）
+    if crate::sync::process_remote_commands(&base_config, &active_config, &store)
+        != crate::sync::RemoteControlSignal::Continue
+    {
+        running.store(false, Ordering::SeqCst);
+        return Ok(());
+    }
 
     // 启动即报到：否则一台没有新命中的机器要等到下次落盘命中才会
     // 出现在服务端「终端」页。
@@ -341,7 +346,12 @@ fn run_loop(
                     }
                 }
             }
-            crate::sync::process_remote_commands(&base_config, &active_config, &store);
+            if crate::sync::process_remote_commands(&base_config, &active_config, &store)
+                != crate::sync::RemoteControlSignal::Continue
+            {
+                running.store(false, Ordering::SeqCst);
+                break;
+            }
         }
 
         // 定期向服务端拉取统一策略（扫描路径、定时周期、白名单与规则），变化时热更新。

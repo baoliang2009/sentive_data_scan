@@ -1078,7 +1078,18 @@
               '<div style="font-size:11px">' +
               esc(agent.remote_addr || '') +
               '</div></td>' +
-              '<td><button class="btn btn-sm" data-action="delete-agent" data-agent="' +
+              '<td style="white-space:nowrap;text-align:right">' +
+              '<button class="btn btn-sm" data-action="stop-agent" data-agent="' +
+              esc(agent.id) +
+              '" data-host="' +
+              esc(agent.hostname) +
+              '">停止</button> ' +
+              '<button class="btn btn-sm btn-danger" data-action="uninstall-agent" data-agent="' +
+              esc(agent.id) +
+              '" data-host="' +
+              esc(agent.hostname) +
+              '">卸载</button> ' +
+              '<button class="btn btn-sm" data-action="delete-agent" data-agent="' +
               esc(agent.id) +
               '" data-host="' +
               esc(agent.hostname) +
@@ -1461,6 +1472,38 @@
             })
             .catch(showError);
         });
+        break;
+      }
+      case 'stop-agent': {
+        var stopId = actionEl.dataset.agent;
+        var stopHost = actionEl.dataset.host;
+        confirmDialog(
+          '停止客户端？',
+          '将通知「' + stopHost + '」停止当前守护进程运行（下次开机仍会自启）。',
+          function () {
+            api('/api/agents/stop', { method: 'POST', body: { agent_id: stopId } })
+              .then(function () {
+                toast('已下发停止指令，终端将在数秒内响应');
+              })
+              .catch(showError);
+          }
+        );
+        break;
+      }
+      case 'uninstall-agent': {
+        var unId = actionEl.dataset.agent;
+        var unHost = actionEl.dataset.host;
+        confirmDialog(
+          '卸载客户端？',
+          '将通知「' + unHost + '」移除开机自启、清理本地配置与台账并退出进程。',
+          function () {
+            api('/api/agents/uninstall', { method: 'POST', body: { agent_id: unId } })
+              .then(function () {
+                toast('已下发卸载指令，终端将在数秒内清理并退出');
+              })
+              .catch(showError);
+          }
+        );
         break;
       }
       case 'delete-agent': {

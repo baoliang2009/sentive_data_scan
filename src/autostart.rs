@@ -21,6 +21,13 @@ pub fn status() -> Result<String> {
     imp::status()
 }
 
+/// 检查当前是否已安装开机自启项。
+pub fn is_installed() -> bool {
+    status()
+        .map(|text| text.contains("已安装"))
+        .unwrap_or(false)
+}
+
 fn exe_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("无法获取当前可执行文件路径")?;
     #[cfg(target_os = "windows")]

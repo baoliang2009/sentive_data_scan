@@ -266,6 +266,10 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
             Err(error) => fail(error),
         },
 
+        ("POST", "/api/agents/stop") => enqueue_agent_action(request, state, actor, "stop"),
+
+        ("POST", "/api/agents/uninstall") => enqueue_agent_action(request, state, actor, "uninstall"),
+
         ("DELETE", "/api/agents") => {
             let Some(agent_id) = request.query_params().get("id").cloned() else {
                 return error_response(400, "缺少 id");
@@ -614,6 +618,25 @@ impl LoginThrottle {
 impl Default for LoginThrottle {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn enqueue_agent_action(
+    request: &Request,
+    state: &AppState,
+    actor: &str,
+    action: &str,
+) -> super::http::Response {
+    let body = match request.json() {
+        Ok(body) => body,
+        Err(error) => return error_response(400, error),
+    };
+    let Some(agent_id) = body.get("agent_id").and_then(Value::as_str) else {
+        return error_response(400, "缺少 agent_id");
+    };
+    match state.store.enqueue_agent_command(agent_id, action, actor) {
+        Ok(cmd) => ok(json!({ "ok": true, "command": cmd })),
+        Err(error) => error_response(400, format!("{error:#}")),
     }
 }
 

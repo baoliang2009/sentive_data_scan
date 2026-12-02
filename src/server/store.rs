@@ -881,28 +881,62 @@ impl ServerStore {
                 updated_at,
             });
         }
-        let now = crate::util::now_ts();
-        tx.execute(
-            "INSERT INTO agent_commands(agent_id, action, target_path, status, message, created_by, created_at, updated_at)
-             VALUES(?1, 'delete_file', ?2, 'pending', '', ?3, ?4, ?4)",
-            params![agent_id, target_path, actor, now],
-        )?;
-        let id = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO audit_log(at, actor, action, detail) VALUES(?1, ?2, 'delete_file', ?3)",
-            params![now, actor, format!("agent={agent_id} path={target_path}")],
-        )?;
+        let cmd = insert_command_tx(&tx, &agent_id, "delete_file", &target_path, actor)?;
         tx.commit()?;
-        Ok(AgentCommand {
-            id,
-            agent_id,
-            action: "delete_file".to_string(),
-            target_path,
-            status: "pending".to_string(),
-            message: String::new(),
-            created_at: now,
-            updated_at: now,
-        })
+        Ok(cmd)
+    }
+
+    /// 管理员发起「停止」或「卸载」终端指令。
+    pub fn enqueue_agent_command(
+        &self,
+        agent_id: &str,
+        action: &str,
+        actor: &str,
+    ) -> Result<AgentCommand> {
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            anyhow::bail!("agent_id 不能为空");
+        }
+        if !matches!(action, "stop" | "uninstall") {
+            anyhow::bail!("不支持的终端控制指令：{action}");
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM agents WHERE id = ?1",
+                params![agent_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            anyhow::bail!("终端 {agent_id} 不存在");
+        }
+        let existing: Option<(i64, i64, i64)> = tx
+            .query_row(
+                "SELECT id, created_at, updated_at FROM agent_commands
+                 WHERE agent_id = ?1 AND action = ?2 AND status = 'pending'
+                 LIMIT 1",
+                params![agent_id, action],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((id, created_at, updated_at)) = existing {
+            tx.commit()?;
+            return Ok(AgentCommand {
+                id,
+                agent_id: agent_id.to_string(),
+                action: action.to_string(),
+                target_path: String::new(),
+                status: "pending".to_string(),
+                message: String::new(),
+                created_at,
+                updated_at,
+            });
+        }
+        let cmd = insert_command_tx(&tx, agent_id, action, "", actor)?;
+        tx.commit()?;
+        Ok(cmd)
     }
 
     /// 客户端拉取属于本机的待执行指令。
@@ -1026,5 +1060,40 @@ fn map_event(row: &Row<'_>) -> rusqlite::Result<ServerEvent> {
         event_time: row.get(15)?,
         received_at: row.get(16)?,
         file_deleted: row.get::<_, i64>(17).unwrap_or(0) != 0,
+    })
+}
+
+fn insert_command_tx(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+    action: &str,
+    target_path: &str,
+    actor: &str,
+) -> Result<AgentCommand> {
+    let now = crate::util::now_ts();
+    tx.execute(
+        "INSERT INTO agent_commands(agent_id, action, target_path, status, message, created_by, created_at, updated_at)
+         VALUES(?1, ?2, ?3, 'pending', '', ?4, ?5, ?5)",
+        params![agent_id, action, target_path, actor, now],
+    )?;
+    let id = tx.last_insert_rowid();
+    let detail = if target_path.is_empty() {
+        format!("agent={agent_id}")
+    } else {
+        format!("agent={agent_id} path={target_path}")
+    };
+    tx.execute(
+        "INSERT INTO audit_log(at, actor, action, detail) VALUES(?1, ?2, ?3, ?4)",
+        params![now, actor, action, detail],
+    )?;
+    Ok(AgentCommand {
+        id,
+        agent_id: agent_id.to_string(),
+        action: action.to_string(),
+        target_path: target_path.to_string(),
+        status: "pending".to_string(),
+        message: String::new(),
+        created_at: now,
+        updated_at: now,
     })
 }

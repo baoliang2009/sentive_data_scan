@@ -694,8 +694,24 @@ fn autostart_action(ctx: &AppContext, request: &Request) -> Response {
         .and_then(Value::as_str)
         .unwrap_or("status");
     let result = match action {
-        "install" => autostart::install(&ctx.config_path),
-        "uninstall" => autostart::uninstall(),
+        "install" => {
+            let res = autostart::install(&ctx.config_path);
+            if res.is_ok() {
+                if let Ok(store) = ctx.store() {
+                    let _ = store.set_meta("autostart_disabled", "0");
+                }
+            }
+            res
+        }
+        "uninstall" => {
+            let res = autostart::uninstall();
+            if res.is_ok() {
+                if let Ok(store) = ctx.store() {
+                    let _ = store.set_meta("autostart_disabled", "1");
+                }
+            }
+            res
+        }
         _ => Ok(()),
     };
     if let Err(error) = result {

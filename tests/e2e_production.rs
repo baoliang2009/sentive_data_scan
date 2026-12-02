@@ -789,3 +789,71 @@ fn tc_err_08_binary_empty_and_oversized_file_boundaries() -> Result<()> {
     assert_eq!(summary.files_failed, 0);
     Ok(())
 }
+
+#[test]
+fn tc_func_09_remote_stop_agent_command_lifecycle() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let srv_dir = dir.path().join("srv");
+    let cli_dir = dir.path().join("cli");
+    let scan_dir = dir.path().join("scan");
+    std::fs::create_dir_all(&srv_dir)?;
+    std::fs::create_dir_all(&cli_dir)?;
+    std::fs::create_dir_all(&scan_dir)?;
+
+    std::fs::write(scan_dir.join("s.txt"), "手机号：13812345678\n")?;
+    let server = TestServer::start(&srv_dir, "tok-func-09", Vec::new())?;
+    let cfg = Arc::new(client_config(&cli_dir, &server, "tok-func-09", vec![scan_dir.clone()]));
+    let store = Arc::new(Store::open(&cfg.database_path())?);
+    let rules = RuleSet::build(&cfg.rules)?;
+    let scanner = Scanner::new(Arc::clone(&cfg), Arc::clone(&store), rules)?;
+    scanner.scan_roots(&[scan_dir], false);
+    scanner.flush_syslog();
+    assert!(wait_until(Duration::from_secs(3), || {
+        server.store.events(&EventFilter::default()).map(|(_, c)| c).unwrap_or(0) == 1
+    }));
+
+    let agents = server.store.agents()?;
+    let agent_id = agents[0].id.clone();
+    let cmd1 = server.store.enqueue_agent_command(&agent_id, "stop", "admin")?;
+    let cmd2 = server.store.enqueue_agent_command(&agent_id, "stop", "admin")?;
+    assert_eq!(cmd1.id, cmd2.id, "重复下发同类 pending 停止指令应幂等去重");
+
+    let signal = sync::process_remote_commands(&cfg, &cfg, &store);
+    assert_eq!(signal, sync::RemoteControlSignal::Stop);
+    assert_eq!(
+        server.store.pending_commands_for_agent(&agent_id)?.len(),
+        0,
+        "客户端响应 stop 后应已回执完成"
+    );
+    Ok(())
+}
+
+#[test]
+fn tc_func_10_remote_uninstall_command_enqueue_and_dedupe() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let srv_dir = dir.path().join("srv");
+    std::fs::create_dir_all(&srv_dir)?;
+    let server = TestServer::start(&srv_dir, "tok-func-10", Vec::new())?;
+
+    let batch = IncomingBatch {
+        agent_id: "agent-uninstall-test".to_string(),
+        hostname: "host-uninstall".to_string(),
+        username: "tester".to_string(),
+        platform: "linux-x86_64".to_string(),
+        version: "0.3.1".to_string(),
+        rule_revision: 0,
+        findings: vec![],
+    };
+    server.store.ingest(&batch, "127.0.0.1")?;
+
+    let cmd = server
+        .store
+        .enqueue_agent_command("agent-uninstall-test", "uninstall", "admin")?;
+    assert_eq!(cmd.action, "uninstall");
+    assert_eq!(cmd.status, "pending");
+    assert!(server
+        .store
+        .enqueue_agent_command("agent-uninstall-test", "unknown", "admin")
+        .is_err());
+    Ok(())
+}

@@ -53,6 +53,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Ui(args) => {
+            ensure_autostart_on_run(&config, &config_path);
             let watch_active = if args.no_watch {
                 tracing::info!("已通过 --no-watch 关闭后台落盘监控");
                 false
@@ -72,7 +73,7 @@ fn run(cli: Cli) -> Result<()> {
             data_sentinel::webui::run(cli.config.clone(), args.port, !args.no_open, watch_active)
         }
         Command::Config(args) => handle_config(&config, &config_path, args.command),
-        Command::Autostart(args) => handle_autostart(&config_path, args.command),
+        Command::Autostart(args) => handle_autostart(&config, &config_path, args.command),
         Command::NotifyTest => Notifier::new(&config.notify).test(),
         Command::Scan(args) => {
             let store = open_store(&config)?;
@@ -98,6 +99,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Syslog(args) => handle_syslog(&config, args.command),
         Command::Watch(args) | Command::Daemon(args) => {
+            ensure_autostart_on_run(&config, &config_path);
             if args.no_startup_scan {
                 config.scan.scan_on_startup = false;
             }
@@ -283,10 +285,15 @@ fn start_background_watch(config: &Config, config_path: PathBuf) -> Result<()> {
     std::thread::Builder::new()
         .name("sentinel-watch".into())
         .spawn(move || {
-            if let Err(error) =
-                watch::run_detached_with_config_path(config, scanner, notifier, Some(config_path))
+            match watch::run_detached_with_config_path(config, scanner, notifier, Some(config_path))
             {
-                tracing::error!(error = %error, "后台落盘监控退出");
+                Ok(()) => {
+                    tracing::info!("后台监控已停止（收到退出/卸载指令），控制台即将退出");
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    tracing::error!(error = %error, "后台落盘监控退出");
+                }
             }
         })
         .map(|_| ())
@@ -483,13 +490,49 @@ fn handle_config(config: &Config, config_path: &Path, command: ConfigCommand) ->
     }
 }
 
-fn handle_autostart(config_path: &Path, command: AutostartCommand) -> Result<()> {
+fn handle_autostart(
+    config: &Config,
+    config_path: &Path,
+    command: AutostartCommand,
+) -> Result<()> {
     match command {
-        AutostartCommand::Install => autostart::install(config_path),
-        AutostartCommand::Uninstall => autostart::uninstall(),
+        AutostartCommand::Install => {
+            autostart::install(config_path)?;
+            if let Ok(store) = open_store(config) {
+                let _ = store.set_meta("autostart_disabled", "0");
+            }
+            Ok(())
+        }
+        AutostartCommand::Uninstall => {
+            autostart::uninstall()?;
+            if let Ok(store) = open_store(config) {
+                let _ = store.set_meta("autostart_disabled", "1");
+            }
+            Ok(())
+        }
         AutostartCommand::Status => {
             println!("{}", autostart::status()?);
             Ok(())
+        }
+    }
+}
+
+/// 首次运行 `ui`/`daemon`/`watch` 时自动加入系统开机启动项（若未被显式关闭或卸载）。
+fn ensure_autostart_on_run(config: &Config, config_path: &Path) {
+    let disabled = open_store(config)
+        .ok()
+        .and_then(|store| store.get_meta("autostart_disabled").ok().flatten())
+        .as_deref()
+        == Some("1");
+    if disabled || autostart::is_installed() {
+        return;
+    }
+    match autostart::install(config_path) {
+        Ok(()) => {
+            tracing::info!("已自动将 DataSentinel 加入系统开机启动项");
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "自动加入开机启动项失败，可在网页端或命令行手动配置");
         }
     }
 }
