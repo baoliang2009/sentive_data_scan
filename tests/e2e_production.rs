@@ -129,6 +129,7 @@ fn client_config(
     cfg.scan.roots = roots;
     cfg.scan.threads = 2;
     cfg.scan.use_default_excludes = false;
+    cfg.scan.exclude_globs.clear();
     cfg.syslog = SyslogConfig {
         enabled: true,
         server: server.ingest_addr.clone(),
@@ -811,6 +812,7 @@ fn tc_err_06_concurrent_scan_and_sqlite_reads_no_lock_errors() -> Result<()> {
     cfg.scan.roots = vec![scan_dir.clone()];
     cfg.scan.threads = 4;
     cfg.scan.use_default_excludes = false;
+    cfg.scan.exclude_globs.clear();
     let cfg = Arc::new(cfg);
     let store = Arc::new(Store::open(&cfg.database_path())?);
     let rules = RuleSet::build(&cfg.rules)?;
@@ -886,6 +888,7 @@ fn tc_err_08_binary_empty_and_oversized_file_boundaries() -> Result<()> {
     cfg.scan.roots = vec![scan_dir.clone()];
     cfg.scan.max_file_size_mb = 1;
     cfg.scan.use_default_excludes = false;
+    cfg.scan.exclude_globs.clear();
     let cfg = Arc::new(cfg);
     let store = Arc::new(Store::open(&cfg.database_path())?);
     let rules = RuleSet::build(&cfg.rules)?;
