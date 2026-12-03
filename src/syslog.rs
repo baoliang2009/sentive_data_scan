@@ -1051,6 +1051,7 @@ mod tests {
         cfg.enabled = false;
         assert!(SyslogSender::from_config(&cfg).is_none());
         let mut cfg = config();
+        cfg.discovery = "static".to_string();
         cfg.server = "   ".to_string();
         assert!(SyslogSender::from_config(&cfg).is_none());
     }

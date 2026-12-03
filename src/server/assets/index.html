@@ -23,10 +23,14 @@
       <span class="brand-text"><strong>数据哨兵</strong><small>集中管理</small></span>
     </div>
     <h1>管理员登录</h1>
-    <p class="muted small">登录后可查看全部终端的敏感数据告警、统一下发检测规则。</p>
+    <p class="muted small">默认管理员账号 admin / admin123，可在服务设置中添加更多管理员。</p>
     <label class="field">
-      <span>管理口令</span>
-      <input type="password" id="auth-password" required autofocus placeholder="首次启动时终端会打印初始口令">
+      <span>用户名</span>
+      <input type="text" id="auth-username" required autofocus value="admin" placeholder="请输入管理员用户名">
+    </label>
+    <label class="field">
+      <span>密码</span>
+      <input type="password" id="auth-password" required placeholder="请输入登录密码">
     </label>
     <p class="auth-error" id="auth-error" hidden></p>
     <button class="btn btn-primary btn-block" type="submit" id="auth-submit">登录</button>
@@ -96,7 +100,7 @@
 </div>
 
 <div class="modal-root" id="modal-root"></div>
-<div class="toast-root" id="toast-root"></div>
+<div class="toast-stack" id="toast-root"></div>
 
 <script src="/static/app.js"></script>
 </body>

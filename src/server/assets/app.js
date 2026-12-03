@@ -174,11 +174,12 @@
 
   $('#auth-form').addEventListener('submit', function (event) {
     event.preventDefault();
+    var username = (($('#auth-username') || {}).value || 'admin').trim();
     var password = $('#auth-password').value;
     var submit = $('#auth-submit');
     submit.disabled = true;
     submit.textContent = '登录中…';
-    api('/api/login', { method: 'POST', body: { password: password } })
+    api('/api/login', { method: 'POST', body: { username: username, password: password } })
       .then(function () {
         $('#auth-password').value = '';
         showApp();
@@ -812,7 +813,9 @@
     var policyCard =
       '<section class="card"><div class="card-head"><div><h2>客户端统一策略</h2>' +
       '<div class="small muted" style="margin-top:2px">统一下发扫描路径、定时扫描与白名单；客户端默认不扫描本地目录，以服务端下发为准</div></div>' +
-      '<button class="btn btn-sm btn-primary" data-action="save-policy">保存并发布策略</button></div>' +
+      '<div style="display:flex;align-items:center;gap:10px">' +
+      '<span class="small muted" id="policy-save-status"></span>' +
+      '<button class="btn btn-sm btn-primary" data-action="save-policy">保存并发布策略</button></div></div>' +
       '<div style="padding:16px;display:grid;gap:14px">' +
       '<div class="row2">' +
       '<label class="field"><span>统一扫描路径（每行一个目录，支持 ~/Desktop、$HOME 等）</span>' +
@@ -1118,9 +1121,10 @@
   /* ------------------------------------------------------------- 设置 */
 
   function loadSettings() {
-    return Promise.all([api('/api/config'), api('/api/audit')]).then(function (results) {
+    return Promise.all([api('/api/config'), api('/api/audit'), api('/api/admins')]).then(function (results) {
       state.config = results[0];
       state.audit = results[1].items || [];
+      state.admins = results[2].items || [];
       $('#view').innerHTML = settingsHtml();
     });
   }
@@ -1128,6 +1132,25 @@
   function settingsHtml() {
     var config = state.config || {};
     var ingest = config.ingest || {};
+    var adminRows = (state.admins || []).length
+      ? state.admins
+          .map(function (admin) {
+            return (
+              '<tr><td><strong>' +
+              esc(admin.username) +
+              '</strong></td><td class="cell-sub">' +
+              esc(fmtTs(admin.created_at)) +
+              '</td><td style="text-align:right;white-space:nowrap">' +
+              '<button class="btn btn-sm" data-action="edit-admin-pwd" data-username="' +
+              esc(admin.username) +
+              '">改密</button> ' +
+              '<button class="btn btn-sm btn-danger" data-action="delete-admin" data-username="' +
+              esc(admin.username) +
+              '">删除</button></td></tr>'
+            );
+          })
+          .join('')
+      : '<tr><td colspan="3"><div class="empty">暂无管理员账号</div></td></tr>';
     var auditRows = state.audit.length
       ? state.audit
           .map(function (item) {
@@ -1223,6 +1246,13 @@
       (config.webhook && config.webhook.has_url ? '已配置' : '未配置') +
       '</div></div>' +
       '</div></section>' +
+      '<section class="card"><div class="card-head"><div><h2>管理员账号</h2>' +
+      '<div class="small muted" style="margin-top:2px">支持配置多个控制台管理员（默认账号 admin / admin123）</div></div>' +
+      '<button class="btn btn-sm btn-primary" data-action="add-admin">新增管理员</button></div>' +
+      '<div class="table-wrap"><table class="grid"><thead><tr><th>用户名</th><th>创建时间</th>' +
+      '<th style="text-align:right">操作</th></tr></thead><tbody>' +
+      adminRows +
+      '</tbody></table></div></section>' +
       '<section class="card"><div class="card-head"><div><h2>数据维护</h2>' +
       '<div class="small muted" style="margin-top:2px">清理不可恢复，请谨慎操作</div></div>' +
       '<button class="btn btn-sm" data-action="purge">清理过期告警</button></div>' +
@@ -1407,9 +1437,69 @@
           })
           .catch(showError);
         break;
-      case 'save-policy':
-        publishRules(currentRulesConfig(), '更新客户端扫描策略与白名单', currentPolicyConfig());
+      case 'save-policy': {
+        var btn = actionEl;
+        var statusEl = $('#policy-save-status');
+        btn.disabled = true;
+        btn.textContent = '保存中…';
+        if (statusEl) statusEl.textContent = '';
+        publishRules(currentRulesConfig(), '更新客户端扫描策略与白名单', currentPolicyConfig())
+          .then(function () {
+            var nextStatus = $('#policy-save-status');
+            if (nextStatus) {
+              nextStatus.textContent = '✓ 已保存并发布';
+              nextStatus.style.color = 'var(--success)';
+            }
+          })
+          .finally(function () {
+            btn.disabled = false;
+            btn.textContent = '保存并发布策略';
+          });
         break;
+      }
+      case 'add-admin':
+      case 'edit-admin-pwd': {
+        var presetUser = action === 'edit-admin-pwd' ? (actionEl.dataset.username || '') : '';
+        openModal(
+          '<div class="modal" style="width:440px"><div class="modal-head"><h3>' +
+            (presetUser ? '修改管理员密码' : '新增管理员账号') +
+            '</h3><span class="spacer"></span><button class="icon-btn" data-action="close-modal">✕</button></div>' +
+            '<div class="modal-body" style="display:grid;gap:12px">' +
+            '<label class="field"><span>用户名</span><input class="input" id="admin-user-input" value="' +
+            esc(presetUser) +
+            '"' +
+            (presetUser ? ' readonly' : ' placeholder="例如 ops"') +
+            '></label>' +
+            '<label class="field"><span>登录密码（至少 4 位）</span><input class="input" type="password" id="admin-pwd-input" placeholder="请输入新密码"></label>' +
+            '</div><div class="modal-foot"><button class="btn btn-sm" data-action="close-modal">取消</button>' +
+            '<button class="btn btn-sm btn-primary" data-action="submit-admin">保存</button></div></div>'
+        );
+        break;
+      }
+      case 'submit-admin': {
+        var u = (($('#admin-user-input') || {}).value || '').trim();
+        var p = ($('#admin-pwd-input') || {}).value || '';
+        api('/api/admins', { method: 'POST', body: { username: u, password: p } })
+          .then(function () {
+            closeModal();
+            toast('管理员账号「' + u + '」已保存');
+            return loadSettings();
+          })
+          .catch(showError);
+        break;
+      }
+      case 'delete-admin': {
+        var delUser = actionEl.dataset.username || '';
+        confirmDialog('删除管理员账号？', '确定删除管理员「' + delUser + '」吗？', function () {
+          api('/api/admins?username=' + encodeURIComponent(delUser), { method: 'DELETE' })
+            .then(function () {
+              toast('已删除管理员「' + delUser + '」');
+              return loadSettings();
+            })
+            .catch(showError);
+        });
+        break;
+      }
       case 'whitelist-event': {
         var evPath = actionEl.dataset.path || '';
         var evVal = actionEl.dataset.value || '';

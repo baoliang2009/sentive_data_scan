@@ -120,7 +120,7 @@ pub fn random_token() -> String {
 /// 内存中的会话表：令牌 → 过期时间。
 pub struct Sessions {
     ttl: Duration,
-    inner: Mutex<HashMap<String, Instant>>,
+    inner: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 impl Sessions {
@@ -132,25 +132,36 @@ impl Sessions {
     }
 
     pub fn issue(&self) -> String {
+        self.issue_for("admin")
+    }
+
+    pub fn issue_for(&self, username: &str) -> String {
         let token = random_token();
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // 顺手清理过期会话，避免长期运行后无限增长。
         let now = Instant::now();
-        map.retain(|_, expires| *expires > now);
-        map.insert(token.clone(), Instant::now() + self.ttl);
+        map.retain(|_, (_, expires)| *expires > now);
+        map.insert(
+            token.clone(),
+            (username.to_string(), Instant::now() + self.ttl),
+        );
         token
     }
 
     pub fn valid(&self, token: &str) -> bool {
+        self.session_user(token).is_some()
+    }
+
+    pub fn session_user(&self, token: &str) -> Option<String> {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         match map.get(token) {
-            Some(expires) if *expires > now => true,
+            Some((user, expires)) if *expires > now => Some(user.clone()),
             Some(_) => {
                 map.remove(token);
-                false
+                None
             }
-            None => false,
+            None => None,
         }
     }
 

@@ -34,6 +34,7 @@ pub struct AuthState {
     pub agent_token: String,
     pub allow_anonymous_rules: bool,
     password_hash: String,
+    store: Option<Arc<ServerStore>>,
     throttle: api::LoginThrottle,
 }
 
@@ -45,12 +46,32 @@ impl AuthState {
             agent_token,
             allow_anonymous_rules: config.auth.allow_anonymous_rules,
             password_hash,
+            store: None,
             throttle: api::LoginThrottle::new(),
         }
     }
 
+    pub fn with_store(
+        config: &ServerConfig,
+        password_hash: String,
+        agent_token: String,
+        store: Arc<ServerStore>,
+    ) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::new(config, password_hash, agent_token)
+        }
+    }
+
     pub fn verify(&self, password: &str) -> bool {
-        auth::verify_password(password, &self.password_hash)
+        self.verify_user("admin", password)
+    }
+
+    pub fn verify_user(&self, username: &str, password: &str) -> bool {
+        if let Some(store) = &self.store {
+            return store.verify_admin(username, password);
+        }
+        username.trim() == "admin" && auth::verify_password(password, &self.password_hash)
     }
 
     fn record_failure(&self, remote: &str) {
@@ -81,11 +102,16 @@ pub struct AppState {
 /// 启动服务端：加载配置、初始化凭据、拉起监听。
 pub fn run(config_path: Option<PathBuf>) -> Result<()> {
     let (mut config, path) = ServerConfig::load(config_path.as_deref())?;
-    let (password_hash, password, agent_token, token_generated) =
-        ensure_credentials(&mut config, &path)?;
+    let (password_hash, agent_token, token_generated) = ensure_credentials(&mut config, &path)?;
 
     let store = Arc::new(ServerStore::open(&config.database_path())?);
-    let auth = Arc::new(AuthState::new(&config, password_hash, agent_token.clone()));
+    store.ensure_default_admin(&config.auth.admins, &password_hash)?;
+    let auth = Arc::new(AuthState::with_store(
+        &config,
+        password_hash,
+        agent_token.clone(),
+        Arc::clone(&store),
+    ));
 
     println!("数据哨兵服务端已启动");
     println!("  配置文件：{}", path.display());
@@ -102,14 +128,7 @@ pub fn run(config_path: Option<PathBuf>) -> Result<()> {
             config.ingest.bind, config.ingest.protocol
         );
     }
-
-    if let Some(password) = password {
-        println!();
-        println!("  已生成初始管理口令（仅显示一次，请立即保存）：");
-        println!("    {password}");
-        println!("  已写入配置 auth.admin_password_hash");
-        println!();
-    }
+    println!("  默认管理员：admin / admin123（可在控制台服务设置中添加或修改管理员）");
     println!("  Agent Token：{agent_token}");
     if token_generated {
         println!("    （已生成并写入配置 auth.agent_token）");
@@ -296,49 +315,30 @@ fn start_advertiser(config: &ServerConfig) -> Option<crate::mdns::Advertiser> {
     }
 }
 
-/// 确定三种凭据：管理口令哈希、明文口令（仅首次）、Agent Token。
+/// 确定凭据：不再生成一次性随机管理口令（默认由数据库初始化 admin/admin123），仅按需生成 Agent Token。
 fn ensure_credentials(
     config: &mut ServerConfig,
     path: &std::path::Path,
-) -> Result<(String, Option<String>, String, bool)> {
-    let mut dirty = false;
-
-    // 管理口令：已配置则沿用；否则生成随机口令并写回配置。
-    let (password_hash, plain) = if config.auth.admin_password_hash.trim().is_empty() {
-        let password = auth::generate_passphrase();
-        let hash = auth::hash_password(&password);
-        config.auth.admin_password_hash = hash.clone();
-        dirty = true;
-        (hash, Some(password))
-    } else {
-        (config.auth.admin_password_hash.trim().to_string(), None)
-    };
+) -> Result<(String, String, bool)> {
+    let password_hash = config.auth.admin_password_hash.trim().to_string();
 
     // Agent Token：已配置则沿用；否则生成。
     let (agent_token, token_generated) = if config.auth.agent_token.trim().is_empty() {
         let token = auth::random_token();
         config.auth.agent_token = token.clone();
-        dirty = true;
+        write_back_token(path, &config.auth.agent_token)?;
         (token, true)
     } else {
         (config.auth.agent_token.trim().to_string(), false)
     };
 
-    if dirty {
-        write_back_credentials(
-            path,
-            &config.auth.admin_password_hash,
-            &config.auth.agent_token,
-        )?;
-    }
-    Ok((password_hash, plain, agent_token, token_generated))
+    Ok((password_hash, agent_token, token_generated))
 }
 
-/// 只改写凭据两行，保留用户写在配置里的注释。
-fn write_back_credentials(path: &std::path::Path, hash: &str, token: &str) -> Result<()> {
+/// 只改写凭据行，保留用户写在配置里的注释。
+fn write_back_token(path: &std::path::Path, token: &str) -> Result<()> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    let mut updated = crate::webui::tomlpatch_set_key(&text, "auth", "admin_password_hash", hash);
-    updated = crate::webui::tomlpatch_set_key(&updated, "auth", "agent_token", token);
+    let updated = crate::webui::tomlpatch_set_key(&text, "auth", "agent_token", token);
     std::fs::write(path, updated).with_context(|| format!("无法回写凭据到 {}", path.display()))?;
     let _ = crate::config::secure_file(path);
     Ok(())
@@ -385,19 +385,15 @@ mod tests {
         std::fs::write(&path, crate::server::config::DEFAULT_SERVER_CONFIG).unwrap();
 
         let mut config = ServerConfig::load(Some(&path)).unwrap().0;
-        let (hash, plain, token, generated) = ensure_credentials(&mut config, &path).unwrap();
-        assert!(plain.is_some(), "首次应返回明文口令供打印");
+        let (hash, token, generated) = ensure_credentials(&mut config, &path).unwrap();
+        assert!(hash.is_empty(), "不再自动生成一次性管理口令");
         assert!(generated);
         assert!(!token.is_empty());
-        assert!(auth::verify_password(plain.as_ref().unwrap(), &hash));
 
-        // 回写后再次加载：不应再生成新口令
+        // 回写后再次加载：不应再生成新 Token
         let reloaded = ServerConfig::load(Some(&path)).unwrap().0;
-        assert_eq!(reloaded.auth.admin_password_hash, hash);
         assert_eq!(reloaded.auth.agent_token, token);
-        let (_, plain_again, _, generated_again) =
-            ensure_credentials(&mut reloaded.clone(), &path).unwrap();
-        assert!(plain_again.is_none());
+        let (_, _, generated_again) = ensure_credentials(&mut reloaded.clone(), &path).unwrap();
         assert!(!generated_again);
     }
 
@@ -406,7 +402,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.toml");
         std::fs::write(&path, crate::server::config::DEFAULT_SERVER_CONFIG).unwrap();
-        write_back_credentials(&path, "pbkdf2$1$aa$bb", "token-abc").unwrap();
+        write_back_token(&path, "token-abc").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# Agent 上报与拉取规则使用的共享 Token。"));
         assert!(text.contains("agent_token = \"token-abc\""));

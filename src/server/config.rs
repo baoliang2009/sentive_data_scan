@@ -106,13 +106,23 @@ impl Default for ServerStorageConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdminAccountConfig {
+    pub username: String,
+    pub password: String,
+    pub password_hash: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthConfig {
     /// 允许上报/拉取规则的共享 Token。空表示首次启动自动生成。
     pub agent_token: String,
-    /// Web 控制台管理口令的 PBKDF2 记录。空则首次启动生成随机口令并打印。
+    /// 旧版单口令兼容字段（新版本默认使用 admin/admin123 与多管理员账号）。
     pub admin_password_hash: String,
+    /// 可选：在配置文件中预置多个管理员账号。
+    pub admins: Vec<AdminAccountConfig>,
     /// 会话有效期（分钟）。
     pub session_ttl_minutes: u64,
     /// 是否允许 Agent 匿名读取规则（默认关闭）。
@@ -124,6 +134,7 @@ impl Default for AuthConfig {
         Self {
             agent_token: String::new(),
             admin_password_hash: String::new(),
+            admins: Vec::new(),
             session_ttl_minutes: 480,
             allow_anonymous_rules: false,
         }

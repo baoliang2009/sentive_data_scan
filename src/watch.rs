@@ -458,7 +458,7 @@ fn run_loop(
             due.sort();
             due.dedup();
             tracing::debug!(count = due.len(), "扫描落盘变更");
-            let summary = scanner.scan_paths(&due, false);
+            let summary = scanner.scan_paths(&due, true);
             if summary.new_findings > 0 {
                 log_summary(&summary, "增量扫描");
             }

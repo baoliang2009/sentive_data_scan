@@ -134,6 +134,7 @@ fn client_config(
         enabled: true,
         server: server.ingest_addr.clone(),
         protocol: "tcp".to_string(),
+        discovery: "static".to_string(),
         ..SyslogConfig::default()
     };
     cfg.server = ServerSyncConfig {
@@ -982,5 +983,38 @@ fn tc_func_10_remote_uninstall_command_enqueue_and_dedupe() -> Result<()> {
         .store
         .enqueue_agent_command("agent-uninstall-test", "unknown", "admin")
         .is_err());
+    Ok(())
+}
+
+#[test]
+fn tc_func_11_multi_admin_default_and_crud() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let srv_dir = dir.path().join("srv");
+    std::fs::create_dir_all(&srv_dir)?;
+    let server = TestServer::start(&srv_dir, "tok-func-11", Vec::new())?;
+
+    let configured = vec![data_sentinel::server::config::AdminAccountConfig {
+        username: "secops".to_string(),
+        password: "ops-password".to_string(),
+        password_hash: String::new(),
+    }];
+    // 清空测试构造后按默认逻辑初始化：至少存在配置账号与 admin 账号
+    server.store.ensure_default_admin(&[], "")?;
+    assert!(server.store.verify_admin("admin", "admin123"));
+    assert!(!server.store.verify_admin("admin", "wrong"));
+
+    server.store.ensure_default_admin(&configured, "")?;
+    assert!(server.store.verify_admin("secops", "ops-password"));
+
+    server.store.upsert_admin("auditor", "audit1234")?;
+    assert!(server.store.verify_admin("auditor", "audit1234"));
+    assert_eq!(server.store.list_admins()?.len(), 3);
+
+    server.store.delete_admin("auditor")?;
+    server.store.delete_admin("secops")?;
+    assert!(
+        server.store.delete_admin("admin").is_err(),
+        "不能删除最后一个管理员"
+    );
     Ok(())
 }

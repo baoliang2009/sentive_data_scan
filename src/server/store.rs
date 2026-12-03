@@ -103,7 +103,21 @@ CREATE TABLE IF NOT EXISTS agent_commands (
 );
 
 CREATE INDEX IF NOT EXISTS idx_commands_agent_status ON agent_commands(agent_id, status);
+
+-- 服务端管理控制台管理员账号。
+CREATE TABLE IF NOT EXISTS admin_users (
+    username      TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    created_at    INTEGER NOT NULL
+);
 "#;
+
+/// 控制台管理员信息（不含密码哈希）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminUser {
+    pub username: String,
+    pub created_at: i64,
+}
 
 /// 服务端保存的一条告警。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -998,6 +1012,121 @@ impl ServerStore {
                 "UPDATE events SET file_deleted = 1 WHERE agent_id = ?1 AND path = ?2",
                 params![agent_id.trim(), target_path],
             )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------- admin_users --
+
+    /// 初始化默认管理员（admin / admin123）并同步配置文件中的多管理员账号。
+    pub fn ensure_default_admin(
+        &self,
+        configured: &[crate::server::config::AdminAccountConfig],
+        legacy_hash: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = crate::util::now_ts();
+
+        for account in configured {
+            let username = account.username.trim();
+            if username.is_empty() {
+                continue;
+            }
+            let hash = if !account.password_hash.trim().is_empty() {
+                account.password_hash.trim().to_string()
+            } else if !account.password.is_empty() {
+                crate::server::auth::hash_password(&account.password)
+            } else {
+                continue;
+            };
+            tx.execute(
+                "INSERT INTO admin_users(username, password_hash, created_at) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash",
+                params![username, hash, now],
+            )?;
+        }
+
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM admin_users", [], |r| r.get(0))?;
+        if count == 0 {
+            let hash = if !legacy_hash.trim().is_empty() {
+                legacy_hash.trim().to_string()
+            } else {
+                crate::server::auth::hash_password("admin123")
+            };
+            tx.execute(
+                "INSERT INTO admin_users(username, password_hash, created_at) VALUES('admin', ?1, ?2)",
+                params![hash, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn verify_admin(&self, username: &str, password: &str) -> bool {
+        let Ok(conn) = self.conn() else {
+            return false;
+        };
+        let hash: Option<String> = conn
+            .query_row(
+                "SELECT password_hash FROM admin_users WHERE username = ?1",
+                params![username.trim()],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        hash.is_some_and(|h| crate::server::auth::verify_password(password, &h))
+    }
+
+    pub fn list_admins(&self) -> Result<Vec<AdminUser>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT username, created_at FROM admin_users ORDER BY created_at ASC, username ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AdminUser {
+                username: row.get(0)?,
+                created_at: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn upsert_admin(&self, username: &str, password: &str) -> Result<()> {
+        let username = username.trim();
+        if username.is_empty() || username.len() > 64 {
+            anyhow::bail!("用户名长度需在 1~64 个字符之间");
+        }
+        if password.len() < 4 {
+            anyhow::bail!("密码长度至少为 4 位");
+        }
+        let hash = crate::server::auth::hash_password(password);
+        let conn = self.conn()?;
+        let now = crate::util::now_ts();
+        conn.execute(
+            "INSERT INTO admin_users(username, password_hash, created_at) VALUES(?1, ?2, ?3)
+             ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash",
+            params![username, hash, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_admin(&self, username: &str) -> Result<()> {
+        let username = username.trim();
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM admin_users", [], |r| r.get(0))?;
+        if count <= 1 {
+            anyhow::bail!("至少保留一个管理员账号，无法删除最后一个管理员");
+        }
+        let affected = tx.execute(
+            "DELETE FROM admin_users WHERE username = ?1",
+            params![username],
+        )?;
+        if affected == 0 {
+            anyhow::bail!("管理员账号 {username} 不存在");
         }
         tx.commit()?;
         Ok(())

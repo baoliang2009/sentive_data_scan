@@ -115,8 +115,8 @@ retention_days = 180
 # Syslog 外发：把命中的敏感数据以 RFC 5424 报文推送到日志服务端
 # ---------------------------------------------------------------------------
 [syslog]
-# 默认关闭。开启后只发送脱敏值（如 110105********002X），不会外泄原文。
-enabled = false
+# 默认开启：仅发送脱敏值（如 110105********002X），不会外泄原文。
+enabled = true
 
 # 传输协议：udp（默认，最省事）/ tcp（可靠、支持重连）/ unix（本机套接字，仅 Unix）
 protocol = "udp"
@@ -153,7 +153,7 @@ timeout_ms = 2000
 #   static = 只用上面的 server 字段
 #   mdns   = 通过 mDNS/DNS-SD 在局域网自动发现服务端，无需填写 IP
 #            发现失败时自动回落到 server（填了的话）
-discovery = "static"
+discovery = "mdns"
 
 # mDNS 自动发现的服务类型，需与服务端 syslog_server.mdns_service 一致。
 mdns_service = "_datasentinel._udp.local."

@@ -96,6 +96,7 @@ fn rescan_does_not_forward_again() -> anyhow::Result<()> {
     config.syslog = SyslogConfig {
         enabled: true,
         protocol: "udp".to_string(),
+        discovery: "static".to_string(),
         server: server_addr,
         ..SyslogConfig::default()
     };
@@ -154,6 +155,7 @@ fn syslog_server_accepts_tcp_lines() -> anyhow::Result<()> {
 fn invalid_syslog_config_is_rejected() {
     let mut config = Config::default();
     config.syslog.enabled = true;
+    config.syslog.discovery = "static".to_string();
     config.syslog.server = String::new();
     assert!(config.validate().is_err());
 
@@ -181,8 +183,8 @@ fn disabled_syslog_never_sends() -> anyhow::Result<()> {
     });
     assert!(sender.is_none(), "关闭时不应创建发送端");
 
-    // 也验证一下配置里 write default 是关闭的
-    assert!(!Config::default().syslog.enabled);
+    // 默认配置已开启 syslog 并采用 mDNS 自动发现
+    assert!(Config::default().syslog.enabled);
     let _ = Path::new(".");
     Ok(())
 }

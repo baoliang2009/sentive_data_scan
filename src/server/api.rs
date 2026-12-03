@@ -55,24 +55,33 @@ pub fn login(
         Ok(body) => body,
         Err(error) => return (error_response(400, error), None),
     };
+    let username = body
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("admin");
     let Some(password) = body.get("password").and_then(Value::as_str) else {
         return (error_response(400, "缺少 password"), None);
     };
 
-    if !auth.verify(password) {
+    if !auth.verify_user(username, password) {
         auth.record_failure(&request.remote);
-        tracing::warn!(remote = %request.remote, "控制台登录失败");
-        return (error_response(401, "口令错误"), None);
+        tracing::warn!(username, remote = %request.remote, "控制台登录失败");
+        return (error_response(401, "用户名或密码错误"), None);
     }
     auth.clear_failures(&request.remote);
 
-    let token = auth.sessions.issue();
+    let token = auth.sessions.issue_for(username);
     let cookie = format!(
         "sentinel_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
         auth.session_ttl.as_secs()
     );
-    tracing::info!(remote = %request.remote, "控制台登录成功");
-    (ok(json!({ "ok": true })), Some(cookie))
+    tracing::info!(username, remote = %request.remote, "控制台登录成功");
+    (
+        ok(json!({ "ok": true, "username": username })),
+        Some(cookie),
+    )
 }
 
 pub fn logout(
@@ -94,10 +103,10 @@ pub fn authorize(
     let Some(token) = request.cookie("sentinel_session") else {
         return Err(error_response(401, "未登录"));
     };
-    if !auth.sessions.valid(&token) {
+    let Some(user) = auth.sessions.session_user(&token) else {
         return Err(error_response(401, "会话已过期，请重新登录"));
-    }
-    Ok(format!("admin@{}", request.remote))
+    };
+    Ok(format!("{user}@{}", request.remote))
 }
 
 /// 校验 Agent 共享 Token。
@@ -214,6 +223,42 @@ pub fn handle_agent(request: &Request, state: &AppState) -> (u16, &'static str, 
 pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'static str, Vec<u8>) {
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/api/me") => ok(json!({ "actor": actor, "version": env!("CARGO_PKG_VERSION") })),
+
+        ("GET", "/api/admins") => match state.store.list_admins() {
+            Ok(items) => ok(json!({ "items": items })),
+            Err(error) => fail(error),
+        },
+
+        ("POST", "/api/admins") => {
+            let body = match request.json() {
+                Ok(body) => body,
+                Err(error) => return error_response(400, error),
+            };
+            let username = body.get("username").and_then(Value::as_str).unwrap_or("");
+            let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+            match state.store.upsert_admin(username, password) {
+                Ok(()) => {
+                    let _ = state
+                        .store
+                        .record_audit(actor, "upsert_admin", username.trim());
+                    ok(json!({ "ok": true }))
+                }
+                Err(error) => error_response(400, format!("{error:#}")),
+            }
+        }
+
+        ("DELETE", "/api/admins") => {
+            let Some(username) = request.query_params().get("username").cloned() else {
+                return error_response(400, "缺少 username");
+            };
+            match state.store.delete_admin(&username) {
+                Ok(()) => {
+                    let _ = state.store.record_audit(actor, "delete_admin", &username);
+                    ok(json!({ "ok": true }))
+                }
+                Err(error) => error_response(400, format!("{error:#}")),
+            }
+        }
 
         ("GET", "/api/overview") => match state.store.overview() {
             Ok(mut value) => {

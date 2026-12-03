@@ -313,7 +313,7 @@ pub struct SyslogConfig {
 impl Default for SyslogConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             protocol: "udp".to_string(),
             server: String::new(),
             facility: "auth".to_string(),
@@ -323,7 +323,7 @@ impl Default for SyslogConfig {
             include_snippet: true,
             send_raw: false,
             timeout_ms: 2000,
-            discovery: "static".to_string(),
+            discovery: "mdns".to_string(),
             mdns_service: DEFAULT_MDNS_SERVICE.to_string(),
             mdns_timeout_ms: 4000,
         }
