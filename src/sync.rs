@@ -132,6 +132,8 @@ pub struct RemoteCommand {
     pub id: i64,
     pub action: String,
     pub target_path: String,
+    #[serde(default)]
+    pub payload: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -247,6 +249,42 @@ pub fn process_remote_commands(
                     );
                 }
             },
+            "encrypt_file" => {
+                match safe_encrypt_file(active_config, store, &cmd.target_path, &cmd.payload) {
+                    Ok(msg) => {
+                        tracing::info!(path = %cmd.target_path, "已根据服务端指令加密敏感文件");
+                        let _ = ack_command(base_config, &identity, cmd.id, "done", &msg);
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %cmd.target_path, error = %error, "执行服务端加密文件指令失败");
+                        let _ = ack_command(
+                            base_config,
+                            &identity,
+                            cmd.id,
+                            "failed",
+                            &format!("{error:#}"),
+                        );
+                    }
+                }
+            }
+            "decrypt_file" => {
+                match safe_decrypt_file(active_config, store, &cmd.target_path, &cmd.payload) {
+                    Ok(msg) => {
+                        tracing::info!(path = %cmd.target_path, "已根据服务端指令解密还原文件");
+                        let _ = ack_command(base_config, &identity, cmd.id, "done", &msg);
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %cmd.target_path, error = %error, "执行服务端解密文件指令失败");
+                        let _ = ack_command(
+                            base_config,
+                            &identity,
+                            cmd.id,
+                            "failed",
+                            &format!("{error:#}"),
+                        );
+                    }
+                }
+            }
             "stop" => {
                 tracing::info!("收到服务端停止指令，正在回执并优雅退出");
                 let _ = ack_command(
@@ -301,30 +339,111 @@ fn cleanup_local_installation(config: &Config) {
     let _ = std::fs::remove_file(cfg_dir.join("config.toml"));
 }
 
-fn safe_delete_file(config: &Config, store: &Store, raw_path: &str) -> Result<String> {
+fn validate_managed_path(
+    config: &Config,
+    store: &Store,
+    raw_path: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
     let target = std::path::PathBuf::from(raw_path);
     if !target.is_absolute() {
         bail!("拒绝非绝对路径");
     }
-    let canonical = dunce::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    let canonical = if target.exists() {
+        dunce::canonicalize(&target).unwrap_or_else(|_| target.clone())
+    } else if let (Some(parent), Some(name)) = (target.parent(), target.file_name()) {
+        dunce::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| target.clone())
+    } else {
+        target.clone()
+    };
     let in_roots = config.effective_roots().iter().any(|root| {
         let root_canon = dunce::canonicalize(root).unwrap_or_else(|_| root.clone());
         canonical.starts_with(&root_canon)
     });
     let in_store = store.has_file_or_finding(&target) || store.has_file_or_finding(&canonical);
     if !in_roots && !in_store {
-        bail!("目标文件不在受管目录或扫描台账中，已拒绝删除");
+        bail!("目标文件不在受管目录或扫描台账中，已拒绝操作");
     }
+    Ok((target, canonical))
+}
+
+fn ensure_regular_non_symlink(path: &std::path::Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("无法读取文件属性: {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("目标不是普通文件或为符号链接，拒绝操作");
+    }
+    Ok(())
+}
+
+fn safe_delete_file(config: &Config, store: &Store, raw_path: &str) -> Result<String> {
+    let (target, canonical) = validate_managed_path(config, store, raw_path)?;
     if !target.exists() {
         remove_store_records(store, &target, &canonical);
         return Ok("文件已不存在，已清理本地台账".to_string());
     }
-    if !target.is_file() {
-        bail!("目标不是普通文件，拒绝删除");
-    }
+    ensure_regular_non_symlink(&target)?;
     std::fs::remove_file(&target).with_context(|| format!("删除文件失败: {}", target.display()))?;
     remove_store_records(store, &target, &canonical);
     Ok("已删除文件".to_string())
+}
+
+fn encrypted_file_path(raw_path: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{raw_path}.{}", crate::crypto::ENCRYPTED_EXT))
+}
+
+fn safe_encrypt_file(
+    config: &Config,
+    store: &Store,
+    raw_path: &str,
+    key_b64: &str,
+) -> Result<String> {
+    let (target, canonical) = validate_managed_path(config, store, raw_path)?;
+    if !target.exists() {
+        bail!("待加密文件不存在: {}", target.display());
+    }
+    ensure_regular_non_symlink(&target)?;
+    let plaintext =
+        std::fs::read(&target).with_context(|| format!("读取文件失败: {}", target.display()))?;
+    let encrypted = crate::crypto::encrypt_bytes(&plaintext, key_b64)?;
+
+    let out_path = encrypted_file_path(raw_path);
+    let tmp_path =
+        std::path::PathBuf::from(format!("{raw_path}.{}.tmp", crate::crypto::ENCRYPTED_EXT));
+    std::fs::write(&tmp_path, &encrypted)
+        .with_context(|| format!("写入临时加密文件失败: {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &out_path)
+        .with_context(|| format!("生成加密文件失败: {}", out_path.display()))?;
+    std::fs::remove_file(&target)
+        .with_context(|| format!("删除原明文文件失败: {}", target.display()))?;
+    remove_store_records(store, &target, &canonical);
+    Ok(format!("已加密为 {}", out_path.display()))
+}
+
+fn safe_decrypt_file(
+    config: &Config,
+    store: &Store,
+    raw_path: &str,
+    key_b64: &str,
+) -> Result<String> {
+    let (target, _canonical) = validate_managed_path(config, store, raw_path)?;
+    let enc_path = encrypted_file_path(raw_path);
+    if !enc_path.exists() {
+        bail!("待解密文件不存在: {}", enc_path.display());
+    }
+    ensure_regular_non_symlink(&enc_path)?;
+    let blob = std::fs::read(&enc_path)
+        .with_context(|| format!("读取加密文件失败: {}", enc_path.display()))?;
+    let plaintext = crate::crypto::decrypt_bytes(&blob, key_b64)?;
+
+    let tmp_path = std::path::PathBuf::from(format!("{raw_path}.dec.tmp"));
+    std::fs::write(&tmp_path, &plaintext)
+        .with_context(|| format!("写入临时解密文件失败: {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &target)
+        .with_context(|| format!("还原明文文件失败: {}", target.display()))?;
+    let _ = std::fs::remove_file(&enc_path);
+    Ok(format!("已解密还原到 {}", target.display()))
 }
 
 fn remove_store_records(store: &Store, target: &std::path::Path, canonical: &std::path::Path) {

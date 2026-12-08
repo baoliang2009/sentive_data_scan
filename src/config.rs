@@ -423,7 +423,7 @@ pub fn default_exclude_extensions() -> Vec<String> {
         "mp3", "wav", "flac", "aac", "ogg", "m4a", "mp4", "mkv", "avi", "mov", "wmv", "flv", "zip",
         "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso", "dmg", "pkg", "deb", "rpm", "exe",
         "dll", "so", "dylib", "bin", "class", "o", "a", "obj", "lib", "pdb", "sys", "ttf", "otf",
-        "woff", "woff2", "eot", "db", "sqlite", "sqlite3", "mdb", "lock",
+        "woff", "woff2", "eot", "db", "sqlite", "sqlite3", "mdb", "lock", "dsenc",
     ]
     .iter()
     .map(|item| item.to_string())

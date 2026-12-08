@@ -735,3 +735,91 @@ fn tc_cs_09_admin_uninstall_command_acks_and_returns_uninstall_signal() -> Resul
     let _ = RemoteControlSignal::Uninstall;
     Ok(())
 }
+
+#[test]
+fn tc_cs_10_remote_encrypt_and_server_decrypt_lifecycle() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let srv_dir = dir.path().join("srv");
+    let cli_dir = dir.path().join("cli");
+    let scan_dir = dir.path().join("scan");
+    std::fs::create_dir_all(&srv_dir)?;
+    std::fs::create_dir_all(&cli_dir)?;
+    std::fs::create_dir_all(&scan_dir)?;
+
+    let secret_path = scan_dir.join("secret.txt");
+    let original_bytes = "员工身份证：11010519491231002X\n";
+    std::fs::write(&secret_path, original_bytes)?;
+
+    let server = InteractionServer::start(&srv_dir, "tok-enc-10", false, false)?;
+    let cfg = Arc::new(client_cfg(
+        &cli_dir,
+        &server,
+        "tok-enc-10",
+        vec![scan_dir.clone()],
+        true,
+    ));
+    let store = Arc::new(Store::open(&cfg.database_path())?);
+    let rules = data_sentinel::rules::RuleSet::build(&cfg.rules)?;
+    let scanner = Scanner::new(Arc::clone(&cfg), Arc::clone(&store), rules)?;
+
+    let summary = scanner.scan_roots(&[scan_dir], false);
+    assert_eq!(summary.findings, 1);
+    scanner.flush_syslog();
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        server
+            .store
+            .events(&EventFilter::default())
+            .map(|(_, total)| total == 1)
+            .unwrap_or(false)
+    }));
+
+    let (events, _) = server.store.events(&EventFilter::default())?;
+    let event_id = events[0].id;
+    let cookie = server.admin_login("admin", "admin123")?;
+
+    // 1. 管理员在服务端下发加密指令
+    let (status, body, _) = server.admin_request(
+        "POST",
+        "/api/events/encrypt-file",
+        Some(&cookie),
+        Some(&format!(r#"{{"event_id":{event_id}}}"#)),
+    )?;
+    assert_eq!(status, 200, "下发加密指令失败: {body}");
+
+    assert_eq!(
+        sync::process_remote_commands(&cfg, &cfg, &store),
+        RemoteControlSignal::Continue
+    );
+    assert!(!secret_path.exists(), "原明文文件应已删除");
+    let enc_path = std::path::PathBuf::from(format!("{}.dsenc", secret_path.display()));
+    assert!(enc_path.exists(), "应生成 .dsenc 加密文件");
+    let enc_bytes = std::fs::read(&enc_path)?;
+    assert!(enc_bytes.starts_with(b"DSENC1"));
+    assert!(!String::from_utf8_lossy(&enc_bytes).contains("11010519491231002X"));
+
+    let (events_after_enc, _) = server.store.events(&EventFilter::default())?;
+    assert!(events_after_enc[0].file_encrypted);
+    assert!(!events_after_enc[0].file_deleted);
+
+    // 2. 管理员在服务端下发解密还原指令（使用服务端托管的密钥）
+    let (status, body, _) = server.admin_request(
+        "POST",
+        "/api/events/decrypt-file",
+        Some(&cookie),
+        Some(&format!(r#"{{"event_id":{event_id}}}"#)),
+    )?;
+    assert_eq!(status, 200, "下发解密指令失败: {body}");
+
+    assert_eq!(
+        sync::process_remote_commands(&cfg, &cfg, &store),
+        RemoteControlSignal::Continue
+    );
+    assert!(secret_path.exists(), "原文件应已解密还原");
+    assert!(!enc_path.exists(), "解密后应清理 .dsenc 文件");
+    assert_eq!(std::fs::read_to_string(&secret_path)?, original_bytes);
+
+    let (events_after_dec, _) = server.store.events(&EventFilter::default())?;
+    assert!(!events_after_dec[0].file_encrypted);
+    Ok(())
+}

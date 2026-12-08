@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS events (
     event_time    TEXT NOT NULL DEFAULT '',   -- 客户端本地时间（RFC 3339）
     received_at   INTEGER NOT NULL,
     file_deleted  INTEGER NOT NULL DEFAULT 0,
+    file_encrypted INTEGER NOT NULL DEFAULT 0,
     UNIQUE(agent_id, rule_id, match_hash, received_at)
 );
 
@@ -89,12 +90,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail     TEXT NOT NULL DEFAULT ''
 );
 
--- 下发给客户端的远端指令队列（如删除敏感文件）。
+-- 下发给客户端的远端指令队列（如删除/加密/解密敏感文件）。
 CREATE TABLE IF NOT EXISTS agent_commands (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id    TEXT NOT NULL,
     action      TEXT NOT NULL,
     target_path TEXT NOT NULL,
+    payload     TEXT NOT NULL DEFAULT '',
     status      TEXT NOT NULL DEFAULT 'pending',
     message     TEXT NOT NULL DEFAULT '',
     created_by  TEXT NOT NULL DEFAULT '',
@@ -103,6 +105,15 @@ CREATE TABLE IF NOT EXISTS agent_commands (
 );
 
 CREATE INDEX IF NOT EXISTS idx_commands_agent_status ON agent_commands(agent_id, status);
+
+-- 服务端托管的敏感文件加密密钥（按终端+文件路径隔离）。
+CREATE TABLE IF NOT EXISTS file_keys (
+    agent_id    TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    key_b64     TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, path)
+);
 
 -- 服务端管理控制台管理员账号。
 CREATE TABLE IF NOT EXISTS admin_users (
@@ -140,6 +151,7 @@ pub struct ServerEvent {
     pub event_time: String,
     pub received_at: i64,
     pub file_deleted: bool,
+    pub file_encrypted: bool,
 }
 
 /// 服务端下发给客户端的指令。
@@ -149,6 +161,8 @@ pub struct AgentCommand {
     pub agent_id: String,
     pub action: String,
     pub target_path: String,
+    #[serde(default)]
+    pub payload: String,
     pub status: String,
     pub message: String,
     pub created_at: i64,
@@ -296,6 +310,8 @@ impl ServerStore {
             "ALTER TABLE events ADD COLUMN matched TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE events ADD COLUMN file_name TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE events ADD COLUMN file_deleted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE events ADD COLUMN file_encrypted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE agent_commands ADD COLUMN payload TEXT NOT NULL DEFAULT ''",
         ] {
             if let Err(error) = conn.execute(sql, []) {
                 let message = error.to_string();
@@ -596,7 +612,7 @@ impl ServerStore {
 
         let mut stmt = conn.prepare(&format!(
             "SELECT id, agent_id, hostname, username, rule_id, rule_name, category, severity,
-                    masked, matched, file_name, path, line, column_no, snippet, event_time, received_at, file_deleted
+                    masked, matched, file_name, path, line, column_no, snippet, event_time, received_at, file_deleted, file_encrypted
              FROM events{where_sql}
              ORDER BY received_at DESC, id DESC LIMIT ? OFFSET ?"
         ))?;
@@ -853,51 +869,98 @@ impl ServerStore {
         })
     }
 
-    /// 管理员发起「删除敏感文件」指令：根据告警记录下发到对应客户端。
-    pub fn enqueue_delete_file(&self, event_id: i64, actor: &str) -> Result<AgentCommand> {
+    /// 管理员发起「删除/加密/解密敏感文件」指令：根据告警记录下发到对应客户端。
+    pub fn enqueue_file_action(
+        &self,
+        event_id: i64,
+        action: &str,
+        actor: &str,
+    ) -> Result<AgentCommand> {
+        if !matches!(action, "delete_file" | "encrypt_file" | "decrypt_file") {
+            anyhow::bail!("不支持的文件操作指令：{action}");
+        }
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, String, i64)> = tx
+        let row: Option<(String, String, i64, i64)> = tx
             .query_row(
-                "SELECT agent_id, path, file_deleted FROM events WHERE id = ?1",
+                "SELECT agent_id, path, file_deleted, file_encrypted FROM events WHERE id = ?1",
                 params![event_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let Some((agent_id, target_path, file_deleted)) = row else {
+        let Some((agent_id, target_path, file_deleted, file_encrypted)) = row else {
             anyhow::bail!("告警记录 {event_id} 不存在");
         };
         if target_path.trim().is_empty() {
-            anyhow::bail!("该告警缺少文件路径，无法下发删除指令");
+            anyhow::bail!("该告警缺少文件路径，无法下发指令");
         }
         if file_deleted != 0 {
             anyhow::bail!("该文件已标记为删除");
         }
-        let existing: Option<(i64, i64, i64)> = tx
+        if action == "encrypt_file" && file_encrypted != 0 {
+            anyhow::bail!("该文件已加密");
+        }
+        if action == "decrypt_file" && file_encrypted == 0 {
+            anyhow::bail!("该文件尚未加密，无需解密");
+        }
+
+        let existing: Option<(i64, String, i64, i64)> = tx
             .query_row(
-                "SELECT id, created_at, updated_at FROM agent_commands
-                 WHERE agent_id = ?1 AND action = 'delete_file' AND target_path = ?2 AND status = 'pending'
+                "SELECT id, payload, created_at, updated_at FROM agent_commands
+                 WHERE agent_id = ?1 AND action = ?2 AND target_path = ?3 AND status = 'pending'
                  LIMIT 1",
-                params![agent_id, target_path],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                params![agent_id, action, target_path],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        if let Some((id, created_at, updated_at)) = existing {
+        if let Some((id, payload, created_at, updated_at)) = existing {
             tx.commit()?;
             return Ok(AgentCommand {
                 id,
                 agent_id,
-                action: "delete_file".to_string(),
+                action: action.to_string(),
                 target_path,
+                payload,
                 status: "pending".to_string(),
                 message: String::new(),
                 created_at,
                 updated_at,
             });
         }
-        let cmd = insert_command_tx(&tx, &agent_id, "delete_file", &target_path, actor)?;
+
+        let now = crate::util::now_ts();
+        let payload = match action {
+            "encrypt_file" => {
+                let key_b64 = crate::crypto::generate_key_b64();
+                tx.execute(
+                    "INSERT INTO file_keys(agent_id, path, key_b64, updated_at)
+                     VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(agent_id, path) DO UPDATE SET
+                        key_b64 = excluded.key_b64,
+                        updated_at = excluded.updated_at",
+                    params![agent_id, target_path, key_b64, now],
+                )?;
+                key_b64
+            }
+            "decrypt_file" => tx
+                .query_row(
+                    "SELECT key_b64 FROM file_keys WHERE agent_id = ?1 AND path = ?2",
+                    params![agent_id, target_path],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow::anyhow!("未找到该文件在服务端托管的解密密钥"))?,
+            _ => String::new(),
+        };
+
+        let cmd = insert_command_tx(&tx, &agent_id, action, &target_path, &payload, actor)?;
         tx.commit()?;
         Ok(cmd)
+    }
+
+    /// 管理员发起「删除敏感文件」指令：根据告警记录下发到对应客户端。
+    pub fn enqueue_delete_file(&self, event_id: i64, actor: &str) -> Result<AgentCommand> {
+        self.enqueue_file_action(event_id, "delete_file", actor)
     }
 
     /// 管理员发起「停止」或「卸载」终端指令。
@@ -942,13 +1005,14 @@ impl ServerStore {
                 agent_id: agent_id.to_string(),
                 action: action.to_string(),
                 target_path: String::new(),
+                payload: String::new(),
                 status: "pending".to_string(),
                 message: String::new(),
                 created_at,
                 updated_at,
             });
         }
-        let cmd = insert_command_tx(&tx, agent_id, action, "", actor)?;
+        let cmd = insert_command_tx(&tx, agent_id, action, "", "", actor)?;
         tx.commit()?;
         Ok(cmd)
     }
@@ -957,7 +1021,7 @@ impl ServerStore {
     pub fn pending_commands_for_agent(&self, agent_id: &str) -> Result<Vec<AgentCommand>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, agent_id, action, target_path, status, message, created_at, updated_at
+            "SELECT id, agent_id, action, target_path, payload, status, message, created_at, updated_at
              FROM agent_commands
              WHERE agent_id = ?1 AND status = 'pending'
              ORDER BY id ASC LIMIT 50",
@@ -968,10 +1032,11 @@ impl ServerStore {
                 agent_id: row.get(1)?,
                 action: row.get(2)?,
                 target_path: row.get(3)?,
-                status: row.get(4)?,
-                message: row.get(5)?,
-                created_at: row.get(6)?,
-                updated_at: row.get(7)?,
+                payload: row.get(4)?,
+                status: row.get(5)?,
+                message: row.get(6)?,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -1007,11 +1072,28 @@ impl ServerStore {
             "UPDATE agent_commands SET status = ?1, message = ?2, updated_at = ?3 WHERE id = ?4",
             params![status, message.trim(), now, command_id],
         )?;
-        if status == "done" && action == "delete_file" {
-            tx.execute(
-                "UPDATE events SET file_deleted = 1 WHERE agent_id = ?1 AND path = ?2",
-                params![agent_id.trim(), target_path],
-            )?;
+        if status == "done" {
+            match action.as_str() {
+                "delete_file" => {
+                    tx.execute(
+                        "UPDATE events SET file_deleted = 1 WHERE agent_id = ?1 AND path = ?2",
+                        params![agent_id.trim(), target_path],
+                    )?;
+                }
+                "encrypt_file" => {
+                    tx.execute(
+                        "UPDATE events SET file_encrypted = 1 WHERE agent_id = ?1 AND path = ?2",
+                        params![agent_id.trim(), target_path],
+                    )?;
+                }
+                "decrypt_file" => {
+                    tx.execute(
+                        "UPDATE events SET file_encrypted = 0 WHERE agent_id = ?1 AND path = ?2",
+                        params![agent_id.trim(), target_path],
+                    )?;
+                }
+                _ => {}
+            }
         }
         tx.commit()?;
         Ok(())
@@ -1189,6 +1271,7 @@ fn map_event(row: &Row<'_>) -> rusqlite::Result<ServerEvent> {
         event_time: row.get(15)?,
         received_at: row.get(16)?,
         file_deleted: row.get::<_, i64>(17).unwrap_or(0) != 0,
+        file_encrypted: row.get::<_, i64>(18).unwrap_or(0) != 0,
     })
 }
 
@@ -1197,13 +1280,14 @@ fn insert_command_tx(
     agent_id: &str,
     action: &str,
     target_path: &str,
+    payload: &str,
     actor: &str,
 ) -> Result<AgentCommand> {
     let now = crate::util::now_ts();
     tx.execute(
-        "INSERT INTO agent_commands(agent_id, action, target_path, status, message, created_by, created_at, updated_at)
-         VALUES(?1, ?2, ?3, 'pending', '', ?4, ?5, ?5)",
-        params![agent_id, action, target_path, actor, now],
+        "INSERT INTO agent_commands(agent_id, action, target_path, payload, status, message, created_by, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, 'pending', '', ?5, ?6, ?6)",
+        params![agent_id, action, target_path, payload, actor, now],
     )?;
     let id = tx.last_insert_rowid();
     let detail = if target_path.is_empty() {
@@ -1220,6 +1304,7 @@ fn insert_command_tx(
         agent_id: agent_id.to_string(),
         action: action.to_string(),
         target_path: target_path.to_string(),
+        payload: payload.to_string(),
         status: "pending".to_string(),
         message: String::new(),
         created_at: now,

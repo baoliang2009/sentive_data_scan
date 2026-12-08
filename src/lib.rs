@@ -10,6 +10,7 @@
 pub mod autostart;
 pub mod cli;
 pub mod config;
+pub mod crypto;
 pub mod detect;
 pub mod identity;
 pub mod mdns;

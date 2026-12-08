@@ -15,7 +15,9 @@ name = "sentinel-server"
 path = "src/bin/sentinel-server.rs"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow = "1.0"
+base64 = "0.22"
 chardetng = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }

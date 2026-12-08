@@ -293,17 +293,13 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
         },
 
         ("POST", "/api/events/delete-file") => {
-            let body = match request.json() {
-                Ok(body) => body,
-                Err(error) => return error_response(400, error),
-            };
-            let Some(event_id) = body.get("event_id").and_then(Value::as_i64) else {
-                return error_response(400, "缺少 event_id");
-            };
-            match state.store.enqueue_delete_file(event_id, actor) {
-                Ok(cmd) => ok(json!({ "ok": true, "command": cmd })),
-                Err(error) => error_response(400, format!("{error:#}")),
-            }
+            enqueue_event_file_action(request, state, actor, "delete_file")
+        }
+        ("POST", "/api/events/encrypt-file") => {
+            enqueue_event_file_action(request, state, actor, "encrypt_file")
+        }
+        ("POST", "/api/events/decrypt-file") => {
+            enqueue_event_file_action(request, state, actor, "decrypt_file")
         }
 
         ("GET", "/api/agents") => match state.store.agents() {
@@ -668,6 +664,25 @@ impl LoginThrottle {
 impl Default for LoginThrottle {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn enqueue_event_file_action(
+    request: &Request,
+    state: &AppState,
+    actor: &str,
+    action: &str,
+) -> super::http::Response {
+    let body = match request.json() {
+        Ok(body) => body,
+        Err(error) => return error_response(400, error),
+    };
+    let Some(event_id) = body.get("event_id").and_then(Value::as_i64) else {
+        return error_response(400, "缺少 event_id");
+    };
+    match state.store.enqueue_file_action(event_id, action, actor) {
+        Ok(cmd) => ok(json!({ "ok": true, "command": cmd })),
+        Err(error) => error_response(400, format!("{error:#}")),
     }
 }
 

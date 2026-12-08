@@ -18,6 +18,8 @@ pub fn render_csv(events: &[ServerEvent]) -> Vec<u8> {
         };
         let status = if ev.file_deleted {
             "已删除"
+        } else if ev.file_encrypted {
+            "已加密"
         } else {
             "存在"
         };
@@ -93,7 +95,13 @@ pub fn render_html(events: &[ServerEvent], total: u64) -> Vec<u8> {
             ev.line,
             html_escape(&ev.matched),
             html_escape(&ev.snippet),
-            if ev.file_deleted { "已删除" } else { "存在" },
+            if ev.file_deleted {
+                "已删除"
+            } else if ev.file_encrypted {
+                "已加密"
+            } else {
+                "存在"
+            },
         );
     }
 
@@ -165,6 +173,7 @@ mod tests {
             event_time: "2026-11-26T10:00:00Z".to_string(),
             received_at: 1700000000,
             file_deleted: false,
+            file_encrypted: false,
         }
     }
 
