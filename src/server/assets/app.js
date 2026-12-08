@@ -40,8 +40,16 @@
     internal: '内部数据'
   };
 
+  var SEV_COLOR = {
+    critical: '#d94b4b',
+    high: '#d94b4b',
+    medium: '#f28d00',
+    low: '#1770e6',
+    info: '#98a2bd'
+  };
+
   var ROUTES = {
-    overview: { title: '总览', sub: '全部终端的敏感数据告警', load: loadOverview },
+    overview: { title: '平台状态概览', sub: '', load: loadOverview },
     users: { title: '按用户', sub: '按终端使用者聚合的敏感数据类型分布', load: loadUsers },
     events: { title: '告警明细', sub: '按用户、类型、级别与内容筛选', load: loadEvents },
     rules: { title: '规则下发', sub: '统一维护检测规则，客户端按版本自动更新', load: loadRules },
@@ -163,13 +171,21 @@
     } else {
       error.hidden = true;
     }
-    var input = $('#auth-password');
+    var input = $('#auth-username');
     if (input) input.focus();
   }
 
   function showApp() {
     $('#auth-view').hidden = true;
     $('#app-view').hidden = false;
+  }
+
+  function setHeaderIdentity(name, version) {
+    var username = String(name || 'admin').split('@')[0];
+    var nameEl = $('#header-username');
+    if (nameEl) nameEl.textContent = username;
+    var verEl = $('#header-version');
+    if (verEl) verEl.textContent = version ? 'v' + version : '';
   }
 
   $('#auth-form').addEventListener('submit', function (event) {
@@ -180,10 +196,16 @@
     submit.disabled = true;
     submit.textContent = '登录中…';
     api('/api/login', { method: 'POST', body: { username: username, password: password } })
-      .then(function () {
+      .then(function (data) {
         $('#auth-password').value = '';
+        setHeaderIdentity((data && data.username) || username);
         showApp();
         boot();
+        api('/api/me')
+          .then(function (me) {
+            setHeaderIdentity(me && me.actor, me && me.version);
+          })
+          .catch(function () {});
       })
       .catch(function (error) {
         $('#auth-error').textContent = error.message;
@@ -191,7 +213,7 @@
       })
       .finally(function () {
         submit.disabled = false;
-        submit.textContent = '登录';
+        submit.textContent = '立即登录';
       });
   });
 
@@ -210,6 +232,26 @@
     });
   }
 
+  /* 密码显示/隐藏切换 */
+  var pwdToggle = $('#auth-pwd-toggle');
+  var pwdInput = $('#auth-password');
+  if (pwdToggle && pwdInput) {
+    pwdToggle.addEventListener('click', function () {
+      pwdInput.type = pwdInput.type === 'password' ? 'text' : 'password';
+    });
+  }
+
+  /* 用户名回车跳到密码 */
+  var userInput = $('#auth-username');
+  if (userInput && pwdInput) {
+    userInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        pwdInput.focus();
+      }
+    });
+  }
+
   /* ------------------------------------------------------------- 路由 */
 
   function parseRoute() {
@@ -224,6 +266,8 @@
     var meta = ROUTES[name];
     $('#page-title').textContent = meta.title;
     $('#page-sub').textContent = meta.sub;
+    var actions = $('#topbar-actions');
+    if (actions) actions.innerHTML = '';
     Array.prototype.forEach.call(document.querySelectorAll('.nav-item'), function (item) {
       item.classList.toggle('active', item.dataset.route === name);
     });
@@ -238,92 +282,280 @@
 
   /* ------------------------------------------------------------- 总览 */
 
+  function overviewTrendSvg(events) {
+    var days = 14;
+    var now = Math.floor(Date.now() / 1000);
+    var buckets = [];
+    var i;
+    for (i = 0; i < days; i++) buckets.push(0);
+    (events || []).forEach(function (event) {
+      var t = Number(event.received_at) || 0;
+      if (!t) return;
+      var daysAgo = Math.floor((now - t) / 86400);
+      if (daysAgo >= 0 && daysAgo < days) buckets[days - 1 - daysAgo]++;
+    });
+    var peak = Math.max.apply(null, buckets.concat([1]));
+    var step = Math.max(1, Math.ceil(peak / 4));
+    var yMax = step * 4;
+    var W = 1000;
+    var H = 230;
+    var pl = 44;
+    var pr = 18;
+    var pt = 16;
+    var pb = 34;
+    var plotW = W - pl - pr;
+    var plotH = H - pt - pb;
+    var xAt = function (idx) {
+      return pl + (plotW * idx) / (days - 1);
+    };
+    var yAt = function (val) {
+      return pt + plotH - (plotH * val) / yMax;
+    };
+    var grid = '';
+    for (i = 0; i <= 4; i++) {
+      var val = step * i;
+      var y = yAt(val);
+      grid +=
+        '<line x1="' + pl + '" y1="' + y + '" x2="' + (W - pr) + '" y2="' + y + '" stroke="#ebeef4" stroke-width="1"/>' +
+        '<text x="' + (pl - 8) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#999">' + val + '</text>';
+    }
+    var points = [];
+    for (i = 0; i < days; i++) {
+      points.push([xAt(i), yAt(buckets[i])]);
+    }
+    var line = points.map(function (p, idx) {
+      return (idx === 0 ? 'M' : 'L') + p[0].toFixed(1) + ' ' + p[1].toFixed(1);
+    }).join(' ');
+    var area = line + ' L' + xAt(days - 1).toFixed(1) + ' ' + yAt(0) + ' L' + xAt(0).toFixed(1) + ' ' + yAt(0) + ' Z';
+    var labels = '';
+    for (i = 0; i < days; i += 2) {
+      var d = new Date((now - (days - 1 - i) * 86400) * 1000);
+      var label = String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+      labels += '<text x="' + xAt(i) + '" y="' + (H - 10) + '" text-anchor="middle" font-size="11" fill="#999">' + label + '</text>';
+    }
+    var last = points[points.length - 1];
+    return (
+      '<svg class="vd-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="xMidYMid meet" aria-hidden="true">' +
+      '<defs><linearGradient id="vdTrendFill" x1="0" y1="0" x2="0" y2="1">' +
+      '<stop offset="0" stop-color="#1770e6" stop-opacity="0.16"/><stop offset="1" stop-color="#1770e6" stop-opacity="0.01"/>' +
+      '</linearGradient></defs>' +
+      grid +
+      '<path d="' + area + '" fill="url(#vdTrendFill)"/>' +
+      '<path d="' + line + '" fill="none" stroke="#1770e6" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>' +
+      '<circle cx="' + last[0].toFixed(1) + '" cy="' + last[1].toFixed(1) + '" r="3.6" fill="#1770e6" stroke="#fff" stroke-width="1.5"/>' +
+      labels +
+      '</svg>'
+    );
+  }
+
+
   function loadOverview() {
-    return api('/api/overview').then(function (data) {
+    return Promise.all([
+      api('/api/overview'),
+      api('/api/events?limit=300'),
+      api('/api/agents')
+    ]).then(function (results) {
+      var data = results[0];
+      var eventPayload = results[1] || {};
+      var agentPayload = results[2] || {};
+      var allEvents = eventPayload.items || [];
+      var recentEvents = allEvents.slice(0, 6);
+      var agents = agentPayload.items || [];
+      var agent = agents[0] || null;
       state.overview = data;
       var sev = data.by_severity || {};
-      var stats = [
-        { label: '告警总数', value: data.events, hint: '全部终端累计' },
-        { label: '近 24 小时', value: data.events_24h, hint: '新增告警' },
-        {
-          label: '严重 / 高危',
-          value: (sev.critical || 0) + (sev.high || 0),
-          hint: '需要优先处理',
-          cls: 'critical'
-        },
-        { label: '接入终端', value: data.agents, hint: '上报过数据的客户端' }
-      ];
-      var statHtml = stats
-        .map(function (item) {
-          var isAlert = item.cls === 'critical' && Number(item.value) > 0;
-          return (
-            '<div class="stat-card' +
-            (isAlert ? ' alert' : '') +
-            '"><div class="stat-label">' +
-            esc(item.label) +
-            '</div><div class="stat-value ' +
-            (item.cls || '') +
-            '">' +
-            num(item.value) +
-            '</div><div class="stat-hint">' +
-            esc(item.hint) +
-            '</div></div>'
-          );
-        })
-        .join('');
-
       var ingest = data.ingest || {};
-      var ingestStrip =
-        '<div class="ingest-strip"><div><strong>syslog 接入通道</strong> · 实时接收终端脱敏告警</div>' +
-        '<div class="ingest-metrics"><span>报文 <strong>' +
-        num(ingest.packets) +
-        '</strong></span><span>入库 <strong>' +
-        num(ingest.accepted) +
-        '</strong></span><span>丢弃 <strong>' +
-        num(ingest.rejected) +
-        '</strong></span></div></div>';
+      var sevTotal = ['critical', 'high', 'medium', 'low', 'info'].reduce(function (sum, k) {
+        return sum + Number(sev[k] || 0);
+      }, 0);
 
+      var actions = $('#topbar-actions');
+      if (actions) {
+        actions.innerHTML =
+          '<span class="vd-select" title="统计范围">近 14 天' +
+          '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>' +
+          '</span>' +
+          '<button class="vd-refresh" id="overview-refresh" type="button" title="刷新">' +
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.6-6.3"/><path d="M21 3v6h-6"/></svg>' +
+          '</button>';
+      }
+
+      /* 左上：服务状态 */
+      var serviceCard =
+        '<section class="vd-card">' +
+        '<div class="vd-status">' +
+        '<span class="vd-status__icon" style="background-image:url(/static/img/vdc/vdc.svg)"></span>' +
+        '<span class="vd-status__text"><span class="vd-count-title">数据哨兵服务</span>' +
+        '<span class="vd-count-num vd-count-num--ok">运行中</span></span>' +
+        '</div></section>';
+
+      /* 左下：待处理告警 */
+      var highCount = Number(sev.high || 0) + Number(sev.critical || 0);
+      var pendingCard =
+        '<section class="vd-card">' +
+        '<div class="vd-approve">' +
+        '<span class="vd-approve__icon" style="background-image:url(/static/img/vdc/locked.svg)"></span>' +
+        '<span class="vd-approve__text"><span class="vd-count-title">待处理告警</span>' +
+        '<span class="vd-count-num vd-count-num--dark">' + num(data.events) + '</span></span>' +
+        '<span class="vd-approve__sort">' +
+        '<span class="vd-sort-item vd-sort-item--critical"><span>高危告警</span><b>' + num(highCount) + '</b></span>' +
+        '<span class="vd-sort-item vd-sort-item--alarm"><span>中危告警</span><b>' + num(sev.medium || 0) + '</b></span>' +
+        '</span></div></section>';
+
+      /* 中间：接入状态 */
+      var serviceOk = agents.length > 0;
+      var licenseCard =
+        '<section class="vd-card vd-card--middle">' +
+        '<div class="vd-license">' +
+        '<span class="vd-license__icon" style="background-image:url(/static/img/vdc/license.svg)"></span>' +
+        '<span class="vd-license__text"><span class="vd-count-title">接入状态</span>' +
+        '<span class="vd-count-num ' + (serviceOk ? 'vd-count-num--ok' : 'vd-count-num--gray') + '">' + (serviceOk ? '正常' : '待接入') + '</span></span>' +
+        '<div class="vd-license__list">' +
+        '<div class="vd-license__item"><span>接入终端：</span><b>' + num(data.agents) + '</b></div>' +
+        '<div class="vd-license__item"><span>接收报文：</span><b>' + num(ingest.packets || 0) + '</b></div>' +
+        '<div class="vd-license__item"><span>入库事件：</span><b>' + num(data.events) + '</b></div>' +
+        '<div class="vd-license__item"><span>拒绝报文：</span><b>' + num(ingest.rejected || 0) + '</b></div>' +
+        '<a class="vd-showmore" href="#/agents"><span>查看更多</span><span aria-hidden="true">›</span></a>' +
+        '</div></div></section>';
+
+      /* 右侧：告警信息 */
+      var eventListHtml = recentEvents.length
+        ? recentEvents.map(function (event) {
+            var color = SEV_COLOR[event.severity] || '#999';
+            return (
+              '<div class="vd-event-row" data-event-id="' + esc(event.id) + '">' +
+              '<span class="vd-event-row__desc-wrap">' +
+              '<i class="vd-event-row__dot" style="background:' + color + '"></i>' +
+              '<span class="vd-event-row__desc" title="' + esc(event.rule_name || event.rule_id) + '">' +
+              esc(event.rule_name || event.rule_id) + ' · ' + esc(event.username || event.hostname || '—') +
+              '</span></span>' +
+              '<span class="vd-event-row__time">' + esc(fmtTs(event.received_at)) + '</span>' +
+              '</div>'
+            );
+          }).join('')
+        : '<div class="vd-empty">暂无告警</div>';
+
+      var warningCard =
+        '<section class="vd-card vd-card--warn">' +
+        '<div class="vd-warn__detail"><a class="vd-btn-small" href="#/events">查看详情</a></div>' +
+        '<div class="vd-warn">' +
+        '<div class="vd-warn__count">' +
+        '<div class="vd-warn__iconwrap">' +
+        '<span class="vd-warn__icon" style="background-image:url(/static/img/vdc/warn.svg)"></span>' +
+        '<span class="vd-warn__text"><span class="vd-count-title">告警信息</span>' +
+        '<span class="vd-count-num vd-count-num--dark vd-count-num--warn">' + num(data.events) + '</span></span>' +
+        '</div>' +
+        '<div class="vd-warn__sort">' +
+        '<span class="vd-sort-item vd-sort-item--critical"><span>紧急告警</span><b>' + num(sev.critical || 0) + '</b></span>' +
+        '<span class="vd-sort-item vd-sort-item--danger"><span>重要告警</span><b>' + num(sev.high || 0) + '</b></span>' +
+        '<span class="vd-sort-item vd-sort-item--alarm"><span>次要告警</span><b>' + num(sev.medium || 0) + '</b></span>' +
+        '</div></div>' +
+        '<div class="vd-warn__list">' + eventListHtml + '</div>' +
+        '</div></section>';
+
+      /* 严重级别分布 */
+      var sevOrder = ['critical', 'high', 'medium', 'low', 'info'];
+      var sevBars = sevOrder.map(function (key) {
+        var count = Number(sev[key] || 0);
+        var pct = sevTotal ? Math.round((count / sevTotal) * 100) : 0;
+        var color = SEV_COLOR[key] || '#98a2bd';
+        return (
+          '<div class="vd-bar-row">' +
+          '<span class="vd-bar-row__label">' + esc(SEVERITY_LABEL[key]) + '</span>' +
+          '<span class="vd-bar-row__track"><span class="vd-bar-row__fill" style="width:' + Math.max(pct, count ? 2 : 0) + '%;background:' + color + '"></span></span>' +
+          '<span class="vd-bar-row__value">' + num(count) + ' · ' + pct + '%</span>' +
+          '</div>'
+        );
+      }).join('');
+      var severityCard =
+        '<section class="vd-card vd-card--left">' +
+        '<div class="vd-chart-wrap">' +
+        '<div class="vd-chart-head"><span class="vd-chart-head__title">告警级别分布</span></div>' +
+        '<div class="vd-bars vd-bars--center">' + sevBars + '</div>' +
+        '</div></section>';
+
+      /* 终端接入状态 */
+      var lastSeen = agent ? relative(agent.last_seen) : '—';
+      var netCard =
+        '<section class="vd-card vd-card--left">' +
+        '<div class="vd-chart-wrap">' +
+        '<div class="vd-chart-head"><span class="vd-chart-head__title">终端接入状态</span></div>' +
+        '<div class="vd-net">' +
+        '<span class="vd-net__icon" style="background-image:url(/static/img/vdc/net.svg)"></span>' +
+        '<span class="vd-net__text"><span class="vd-count-title">接入状态</span>' +
+        '<span class="vd-count-num ' + (serviceOk ? 'vd-count-num--ok' : 'vd-count-num--gray') + '">' + (serviceOk ? '正常' : '待接入') + '</span></span>' +
+        '<span class="vd-net__content">' +
+        '<span class="vd-content-item"><span class="vd-content-label">接入地址</span>' +
+        '<span class="vd-content-value">' + esc(agent ? (agent.remote_addr || '—') : '—') + '</span></span>' +
+        '<span class="vd-content-item"><span class="vd-content-label">最近上报</span>' +
+        '<span class="vd-content-value">' + esc(lastSeen) + '</span></span>' +
+        '</span></div></div></section>';
+
+      /* 高频规则（横向条形） */
       var rules = data.top_rules || [];
-      var topRulesCard =
-        '<section class="card"><div class="card-head"><div><h2>高频规则</h2>' +
-        '<div class="small muted" style="margin-top:2px">命中次数最多的检测规则</div></div></div>' +
-        (rules.length
-          ? '<div class="table-wrap"><table class="grid"><thead><tr><th>规则</th><th>ID</th><th style="text-align:right">命中</th></tr></thead><tbody>' +
-            rules
-              .map(function (rule) {
-                return (
-                  '<tr><td>' +
-                  esc(rule.rule_name || rule.rule_id) +
-                  '</td><td class="cell-mono">' +
-                  esc(rule.rule_id) +
-                  '</td><td style="text-align:right">' +
-                  num(rule.count) +
-                  '</td></tr>'
-                );
-              })
-              .join('') +
-            '</tbody></table></div>'
-          : '<div class="empty">暂无告警数据</div>') +
-        '</section>';
+      var ruleMax = rules.length ? Number(rules[0].count) || 1 : 1;
+      var ruleRows = rules.length
+        ? rules.slice(0, 8).map(function (rule) {
+            var count = Number(rule.count || 0);
+            var pct = Math.max(3, Math.round((count / ruleMax) * 100));
+            return (
+              '<div class="vd-rank-row">' +
+              '<span class="vd-rank-row__label" title="' + esc(rule.rule_name || rule.rule_id) + '">' + esc(rule.rule_name || rule.rule_id) + '</span>' +
+              '<span class="vd-rank-row__track"><span class="vd-rank-row__fill" style="width:' + pct + '%"></span></span>' +
+              '<span class="vd-rank-row__value">' + num(count) + '</span>' +
+              '</div>'
+            );
+          }).join('')
+        : '<div class="vd-empty">暂无告警数据</div>';
+      var rulesCard =
+        '<section class="vd-card vd-card--rest">' +
+        '<div class="vd-chart-wrap">' +
+        '<div class="vd-chart-head"><span class="vd-chart-head__title">高频规则</span>' +
+        '<span class="vd-chart-head__sub">Top ' + Math.min(8, rules.length) + ' · 命中次数</span></div>' +
+        '<div class="vd-rank">' + ruleRows + '</div>' +
+        '</div></section>';
 
-      var cards =
-        '<div class="stack">' +
-        '<section class="stat-grid">' +
-        statHtml +
-        '</section>' +
-        ingestStrip +
-        '<div class="split">' +
-        categoryBars(data.by_category, '敏感数据类型分布') +
-        topRulesCard +
+      var trendCard =
+        '<section class="vd-card vd-card--rest">' +
+        '<div class="vd-chart-wrap">' +
+        '<div class="vd-chart-head"><span class="vd-chart-head__title">告警趋势</span>' +
+        '<span class="vd-chart-head__sub">近 14 天</span></div>' +
+        '<div class="vd-chart"><div class="vd-chart__canvas">' + overviewTrendSvg(allEvents) + '</div>' +
+        '<div class="vd-legend"><span><i style="background:#1770e6"></i>告警数（当前 ' + num(data.events) + ' 条）</span></div>' +
+        '</div></div></section>';
+
+      var html =
+        '<div class="vd-home">' +
+        '<div class="vd-row vd-row--top">' +
+        '<div class="vd-col vd-col--left">' + serviceCard + pendingCard + '</div>' +
+        licenseCard +
+        warningCard +
+        '</div>' +
+        '<div class="vd-row vd-row--chart">' +
+        severityCard +
+        trendCard +
+        '</div>' +
+        '<div class="vd-row vd-row--chart">' +
+        netCard +
+        rulesCard +
         '</div>' +
         '</div>';
 
-      $('#view').innerHTML = cards;
+      $('#view').innerHTML = html;
       setNavCount(data.events);
+
+      var refreshBtn = $('#overview-refresh');
+      if (refreshBtn) {
+        refreshBtn.addEventListener('click', function () {
+          refreshBtn.classList.add('is-loading');
+          loadOverview().catch(function (error) {
+            toast(error.message, { type: 'error' });
+          });
+        });
+      }
       return data;
     });
   }
-
   function categoryBars(byCategory, title) {
     var entries = Object.keys(byCategory || {})
       .map(function (key) {
@@ -575,13 +807,25 @@
               '">加白名单</button> ' +
               (event.file_deleted
                 ? '<span class="pill">已删除</span>'
-                : event.path
-                  ? '<button class="btn btn-sm" data-action="delete-event-file" data-id="' +
+                : event.file_encrypted
+                  ? '<span class="pill">已加密</span> ' +
+                    '<button class="btn btn-sm" data-action="decrypt-event-file" data-id="' +
                     esc(event.id) +
                     '" data-path="' +
                     esc(event.path) +
-                    '">删除文件</button>'
-                  : '') +
+                    '">解密还原</button>'
+                  : event.path
+                    ? '<button class="btn btn-sm" data-action="encrypt-event-file" data-id="' +
+                      esc(event.id) +
+                      '" data-path="' +
+                      esc(event.path) +
+                      '">加密文件</button> ' +
+                      '<button class="btn btn-sm" data-action="delete-event-file" data-id="' +
+                      esc(event.id) +
+                      '" data-path="' +
+                      esc(event.path) +
+                      '">删除文件</button>'
+                    : '') +
               '</td>' +
               '</tr>'
             );
@@ -1411,6 +1655,44 @@
         link.remove();
         break;
       }
+      case 'encrypt-event-file': {
+        var evId = Number(actionEl.dataset.id);
+        var filePath = actionEl.dataset.path || '';
+        confirmDialog(
+          '加密客户端敏感文件？',
+          '确定向该终端下发 AES-256-GCM 加密指令，加密本地文件「' + filePath + '」吗？加密后仅可由服务端下发解密还原。',
+          function () {
+            api('/api/events/encrypt-file', { method: 'POST', body: { event_id: evId } })
+              .then(function () {
+                toast('已下发加密指令，客户端将在数秒内执行');
+                setTimeout(function () {
+                  if (state.route === 'events') loadEvents().catch(function () {});
+                }, 8000);
+              })
+              .catch(showError);
+          }
+        );
+        break;
+      }
+      case 'decrypt-event-file': {
+        var evId = Number(actionEl.dataset.id);
+        var filePath = actionEl.dataset.path || '';
+        confirmDialog(
+          '解密还原客户端文件？',
+          '确定由服务端下发托管密钥，将该终端上的加密文件「' + filePath + '.dsenc」解密还原为原文件吗？',
+          function () {
+            api('/api/events/decrypt-file', { method: 'POST', body: { event_id: evId } })
+              .then(function () {
+                toast('已下发解密还原指令，客户端将在数秒内执行');
+                setTimeout(function () {
+                  if (state.route === 'events') loadEvents().catch(function () {});
+                }, 8000);
+              })
+              .catch(showError);
+          }
+        );
+        break;
+      }
       case 'delete-event-file': {
         var evId = Number(actionEl.dataset.id);
         var filePath = actionEl.dataset.path || '';
@@ -1654,10 +1936,33 @@
   api('/api/me')
     .then(function (me) {
       state.me = me;
+      setHeaderIdentity(me && me.actor, me && me.version);
       showApp();
       boot();
     })
     .catch(function () {
       showLogin();
     });
+
+  /* 菜单折叠 */
+  var navToggle = $('#nav-toggle');
+  var appView = $('#app-view');
+  if (navToggle && appView) {
+    navToggle.addEventListener('click', function () {
+      appView.classList.toggle('nav-collapsed');
+    });
+  }
+
+  /* 顶栏搜索：回车跳到告警明细并带关键词 */
+  var headerSearch = $('#header-search');
+  if (headerSearch) {
+    headerSearch.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        var keyword = headerSearch.value.trim();
+        state.filters.q = keyword;
+        state.page = 0;
+        location.hash = '#/events';
+      }
+    });
+  }
 })();

@@ -49,6 +49,14 @@ enum Command {
         /// 明文口令；省略则从标准输入读取
         password: Option<String>,
     },
+    /// 重置指定管理员账号的登录口令（默认 admin）
+    ResetPassword {
+        /// 管理员用户名
+        #[arg(long, default_value = "admin")]
+        username: String,
+        /// 新口令；省略则从标准输入读取
+        password: Option<String>,
+    },
     /// 打印当前 Agent Token（用于配置客户端）
     AgentToken,
     /// 服务端自检：数据库可读写、规则可编译
@@ -104,6 +112,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             println!("{}", auth::hash_password(&password));
             Ok(())
         }
+        Command::ResetPassword { username, password } => reset_password(cli.config, &username, password),
         Command::AgentToken => {
             let (config, _path) = ServerConfig::load(cli.config.as_deref())?;
             if config.auth.agent_token.trim().is_empty() {
@@ -115,6 +124,33 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Doctor => doctor(cli.config),
     }
+}
+
+fn reset_password(
+    config_path: Option<PathBuf>,
+    username: &str,
+    password: Option<String>,
+) -> anyhow::Result<()> {
+    let username = username.trim();
+    if username.is_empty() {
+        anyhow::bail!("用户名不能为空");
+    }
+    let password = match password {
+        Some(password) => password,
+        None => read_password()?,
+    };
+    auth::validate_password_strength(&password)?;
+
+    let (config, path) = ServerConfig::load(config_path.as_deref())?;
+    let store = server::store::ServerStore::open(&config.database_path())?;
+    store.upsert_admin(username, &password)?;
+    println!(
+        "已重置管理员口令：{username}（配置：{}，数据库：{}）",
+        path.display(),
+        config.database_path().display()
+    );
+    println!("提示：如果 server.toml 里仍保留旧的 auth.admin_password_hash，它不会再覆盖数据库中的口令。");
+    Ok(())
 }
 
 fn doctor(config_path: Option<PathBuf>) -> anyhow::Result<()> {

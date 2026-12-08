@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="52px" height="58px" viewBox="0 0 52 58" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+    <title>2.5D图标/CPU</title>
+    <defs>
+        <polygon id="path-1" points="25.875 24.8969421 42.2171216 15.3344421 25.875 5.77194214 9.59212159 15.3081336"></polygon>
+        <filter x="-9.2%" y="-15.7%" width="118.4%" height="131.4%" filterUnits="objectBoundingBox" id="filter-2">
+            <feOffset dx="0" dy="6" in="SourceAlpha" result="shadowOffsetInner1"></feOffset>
+            <feComposite in="shadowOffsetInner1" in2="SourceAlpha" operator="arithmetic" k2="-1" k3="1" result="shadowInnerInner1"></feComposite>
+            <feColorMatrix values="0 0 0 0 0.0975   0 0 0 0 0.300083333   0 0 0 0 0.65  0 0 0 1 0" type="matrix" in="shadowInnerInner1"></feColorMatrix>
+        </filter>
+        <filter x="-35.3%" y="-23.1%" width="170.6%" height="146.2%" filterUnits="objectBoundingBox" id="filter-3">
+            <feGaussianBlur stdDeviation="1.125" in="SourceGraphic"></feGaussianBlur>
+        </filter>
+        <filter x="-35.8%" y="-24.1%" width="171.6%" height="148.2%" filterUnits="objectBoundingBox" id="filter-4">
+            <feGaussianBlur stdDeviation="1.125" in="SourceGraphic"></feGaussianBlur>
+        </filter>
+        <polygon id="path-5" points="25.875 14.0895264 32.6009057 10.1411934 25.875 6.21452637 19.1009057 10.1411934"></polygon>
+        <filter x="-18.5%" y="-31.7%" width="137.0%" height="163.5%" filterUnits="objectBoundingBox" id="filter-6">
+            <feOffset dx="0" dy="5" in="SourceAlpha" result="shadowOffsetInner1"></feOffset>
+            <feComposite in="shadowOffsetInner1" in2="SourceAlpha" operator="arithmetic" k2="-1" k3="1" result="shadowInnerInner1"></feComposite>
+            <feColorMatrix values="0 0 0 0 0.674117647   0 0 0 0 0.688235294   0 0 0 0 0.72  0 0 0 1 0" type="matrix" in="shadowInnerInner1"></feColorMatrix>
+        </filter>
+        <filter x="-21.8%" y="-40.0%" width="143.6%" height="180.0%" filterUnits="objectBoundingBox" id="filter-7">
+            <feGaussianBlur stdDeviation="0.9" in="SourceGraphic"></feGaussianBlur>
+        </filter>
+    </defs>
+    <g id="体验后修改版" stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
+        <g id="首页备份" transform="translate(-102.000000, -159.000000)">
+            <g id="编组" transform="translate(92.000000, 148.000000)">
+                <g id="编组-5" transform="translate(10.125000, 11.366345)">
+                    <g id="编组-3" transform="translate(0.000000, 17.883655)" fill-rule="nonzero">
+                        <g id="编组">
+                            <polygon id="路径" fill="#1765CC" points="51.75 15.1875 51.75 24.1493895 25.875 39.375 9.19264664e-14 24.1493895 9.19264664e-14 15.1875"></polygon>
+                            <polygon id="路径" fill="#1A73E8" points="25.875 30.3524399 25.875 39.375 9.19264664e-14 24.1387853 9.19264664e-14 15.1875"></polygon>
+                            <polygon id="路径" fill="#61A2F6" points="25.875 30.375 51.75 15.1875 25.875 1.83790483e-13 9.19264664e-14 15.1875"></polygon>
+                            <g id="路径">
+                                <use fill="#FFFFFF" xlink:href="#path-1"></use>
+                                <use fill="black" fill-opacity="1" filter="url(#filter-2)" xlink:href="#path-1"></use>
+                            </g>
+                        </g>
+                    </g>
+                    <g id="编组-2" transform="translate(14.435526, 3.437818)" fill-rule="nonzero">
+                        <polygon id="矩形" fill="#DDDFE6" points="-4.47595177e-14 6.66541526 11.4394737 13.2545455 11.4394737 20.8410645 -4.47595177e-14 14.2195296"></polygon>
+                        <polygon id="矩形" fill="#BFC3CC" transform="translate(17.159211, 13.753240) scale(-1, 1) translate(-17.159211, -13.753240) " points="11.4394737 6.66541526 22.8789474 13.2545455 22.8789474 20.8410645 11.4394737 14.2195296"></polygon>
+                        <polygon id="路径" fill="#EBECF0" points="11.4394737 13.2545455 22.8789474 6.66541526 11.4394737 1.34278952e-13 -1.01602937e-13 6.66541526"></polygon>
+                    </g>
+                    <g id="编组-2" transform="translate(28.871053, 12.911552)">
+                        <polygon id="矩形" fill="#DDDFE6" fill-rule="nonzero" points="-1.01602937e-14 6.58565764 11.4394737 13.1747878 11.4394737 19.6363068 -2.03205873e-14 13.014772"></polygon>
+                        <polygon id="路径" fill-opacity="0.32" fill="#50B371" filter="url(#filter-3)" transform="translate(6.285197, 11.159603) scale(-1, 1) translate(-6.285197, -11.159603) " points="10.9496892 12.7813716 1.50394737 18.4721031 1.50394737 9.46843431 11.0664474 3.84710312"></polygon>
+                        <polygon id="矩形" fill="#BFC3CC" fill-rule="nonzero" transform="translate(17.159211, 13.196810) scale(-1, 1) translate(-17.159211, -13.196810) " points="11.4394737 6.75731277 22.8789474 13.1747878 22.8789474 19.6363068 11.4394737 13.1864271"></polygon>
+                        <polygon id="路径" fill="#EBECF0" fill-rule="nonzero" points="11.4394737 13.1747878 22.8789474 6.75731277 11.3446418 0 0 6.58565764"></polygon>
+                    </g>
+                    <g id="编组-2" transform="translate(0.000000, 12.985528)">
+                        <polygon id="矩形" fill="#DDDFE6" fill-rule="nonzero" points="2.03205873e-14 6.66541526 11.4394737 13.2545455 11.4394737 19.7160645 4.06411746e-14 13.0945296"></polygon>
+                        <polygon id="矩形" fill="#BFC3CC" fill-rule="nonzero" transform="translate(17.159211, 13.190740) scale(-1, 1) translate(-17.159211, -13.190740) " points="11.4394737 6.66541526 22.8789474 13.2545455 22.8789474 19.7160645 11.4394737 13.0945296"></polygon>
+                        <polygon id="路径" fill-opacity="0.32" fill="#50B371" filter="url(#filter-4)" points="21.683662 14.4606271 12.375 19.5231271 12.375 10.5194582 21.8004202 5.52635859"></polygon>
+                        <polygon id="路径" fill="#EBECF0" fill-rule="nonzero" points="11.4394737 13.2545455 22.8789474 6.66541526 11.4394737 0 0 6.66541526"></polygon>
+                    </g>
+                    <g id="编组-2" transform="translate(21.042910, 21.594012)" fill-rule="nonzero">
+                        <polygon id="矩形" fill="#50B371" points="0 2.84423301 4.83209047 5.54509709 4.83209047 11.9749503 3.43340678e-14 9.26267981"></polygon>
+                        <polygon id="矩形" fill="#39804B" transform="translate(7.248136, 7.351333) scale(-1, 1) translate(-7.248136, -7.351333) " points="4.83209047 2.72771643 9.66418094 5.54509709 9.66418094 11.9749503 4.83209047 9.26267981"></polygon>
+                        <polygon id="路径" fill="#66CC88" points="4.83209047 5.54509709 9.66418094 2.72771643 4.83209047 0 7.40104528e-14 2.84423301"></polygon>
+                    </g>
+                    <g id="编组-2" transform="translate(27.437393, 25.298678)" fill-rule="nonzero">
+                        <polygon id="矩形" fill="#50B371" points="0 2.84423301 4.83209047 5.54509709 4.83209047 11.9749503 3.43340678e-14 9.26267981"></polygon>
+                        <polygon id="矩形" fill="#39804B" transform="translate(7.248136, 7.351333) scale(-1, 1) translate(-7.248136, -7.351333) " points="4.83209047 2.72771643 9.66418094 5.54509709 9.66418094 11.9749503 4.83209047 9.26267981"></polygon>
+                        <polygon id="路径" fill="#66CC88" points="4.83209047 5.54509709 9.66418094 2.72771643 4.83209047 -1.57601138e-13 5.68434189e-14 2.84423301"></polygon>
+                    </g>
+                    <g id="编组-2" transform="translate(14.435526, 25.415195)" fill-rule="nonzero">
+                        <polygon id="矩形" fill="#50B371" points="0 2.84423301 4.83209047 5.54509709 4.83209047 11.9749503 2.86113869e-14 9.26267981"></polygon>
+                        <polygon id="矩形" fill="#39804B" transform="translate(7.248136, 7.351333) scale(-1, 1) translate(-7.248136, -7.351333) " points="4.83209047 2.72771643 9.66418094 5.54509709 9.66418094 11.9749503 4.83209047 9.26267981"></polygon>
+                        <polygon id="路径" fill="#66CC88" points="4.83209047 5.54509709 9.66418094 2.72771643 4.83209047 -1.57601138e-13 2.86113869e-14 2.84423301"></polygon>
+                    </g>
+                    <g id="编组-2" transform="translate(21.042910, 29.239655)" fill-rule="nonzero">
+                        <polygon id="矩形" fill="#50B371" points="-2.23171441e-13 2.84423301 4.83209047 5.54509709 4.83209047 11.9749503 -1.88837373e-13 9.26267981"></polygon>
+                        <polygon id="矩形" fill="#39804B" transform="translate(7.248136, 7.351333) scale(-1, 1) translate(-7.248136, -7.351333) " points="4.83209047 2.72771643 9.66418094 5.54509709 9.66418094 11.9749503 4.83209047 9.26267981"></polygon>
+                        <polygon id="路径" fill="#66CC88" points="4.83209047 5.54509709 9.66418094 2.72771643 4.83209047 0 -1.66328022e-13 2.84423301"></polygon>
+                    </g>
+                    <g id="路径" fill-rule="nonzero">
+                        <use fill="#FFFFFF" xlink:href="#path-5"></use>
+                        <use fill="black" fill-opacity="1" filter="url(#filter-6)" xlink:href="#path-5"></use>
+                    </g>
+                    <polygon id="路径" fill="#00B27A" fill-rule="nonzero" opacity="0.32" filter="url(#filter-7)" points="25.8509057 14.5086548 32.0384057 11.1530792 25.8509057 7.75865479 19.6634057 11.1530792"></polygon>
+                    <g id="编组-2" transform="translate(21.990052, 0.000000)" fill-rule="nonzero">
+                        <polygon id="矩形" fill="#50B371" points="0.0192754021 2.27538641 3.87531008 4.43607768 3.87531008 9.1505127 0 6.98069627"></polygon>
+                        <polygon id="矩形" fill="#39804B" transform="translate(5.812965, 5.666343) scale(-1, 1) translate(-5.812965, -5.666343) " points="3.87531008 2.18217314 7.75062016 4.43607768 7.75062016 9.1505127 3.89458548 6.98069627"></polygon>
+                        <polygon id="路径" fill="#66CC88" points="3.87531008 4.43607768 7.75062016 2.18217314 3.87531008 0 0.0192754021 2.27538641"></polygon>
+                    </g>
+                </g>
+            </g>
+        </g>
+    </g>
+</svg>

@@ -15,6 +15,14 @@ use super::AppState;
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
+const LOGIN_BG: &[u8] = include_bytes!("assets/img/login-bg.webp");
+const LOGIN_LOGO: &str = include_str!("assets/img/logo.svg");
+const LOGIN_PRODUCT: &str = include_str!("assets/img/product.svg");
+const VDC_HOME_VDC: &str = include_str!("assets/img/vdc/vdc.7852fc22.svg");
+const VDC_HOME_WARN: &str = include_str!("assets/img/vdc/warn.f3aa69b3.svg");
+const VDC_HOME_LICENSE: &str = include_str!("assets/img/vdc/all_authorize_icon.svg");
+const VDC_HOME_NET: &str = include_str!("assets/img/vdc/net.d2d3e728.svg");
+const VDC_HOME_LOCKED: &str = include_str!("assets/img/vdc/lockeduser.fd6659ea.svg");
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// 单请求体上限。
@@ -201,6 +209,32 @@ fn route(request: &Request, state: &AppState) -> RouteOutcome {
             200,
             "application/javascript; charset=utf-8",
             cached_app_js().as_bytes().to_vec(),
+        ),
+        ("GET", "/static/img/login-bg.webp") => (200, "image/webp", LOGIN_BG.to_vec()),
+        ("GET", "/static/img/logo.svg") => (200, "image/svg+xml", LOGIN_LOGO.as_bytes().to_vec()),
+        ("GET", "/static/img/product.svg") => (
+            200,
+            "image/svg+xml",
+            LOGIN_PRODUCT.as_bytes().to_vec(),
+        ),
+        ("GET", "/static/img/vdc/vdc.svg") => {
+            (200, "image/svg+xml", VDC_HOME_VDC.as_bytes().to_vec())
+        }
+        ("GET", "/static/img/vdc/warn.svg") => {
+            (200, "image/svg+xml", VDC_HOME_WARN.as_bytes().to_vec())
+        }
+        ("GET", "/static/img/vdc/license.svg") => (
+            200,
+            "image/svg+xml",
+            VDC_HOME_LICENSE.as_bytes().to_vec(),
+        ),
+        ("GET", "/static/img/vdc/net.svg") => {
+            (200, "image/svg+xml", VDC_HOME_NET.as_bytes().to_vec())
+        }
+        ("GET", "/static/img/vdc/locked.svg") => (
+            200,
+            "image/svg+xml",
+            VDC_HOME_LOCKED.as_bytes().to_vec(),
         ),
         ("GET", "/favicon.ico") => (204, "image/x-icon", Vec::new()),
         ("GET", "/api/health") => api::ok(serde_json::json!({

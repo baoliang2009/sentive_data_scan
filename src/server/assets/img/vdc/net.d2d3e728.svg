@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="72px" height="72px" viewBox="0 0 72 72" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+    <title>编组 5</title>
+    <defs>
+        <path d="M17.7563799,16.5754957 C24.7215165,16.5754957 30.061581,13.5295542 30.061581,9.77219496 C30.061581,6.01483573 24.7215165,2.96889425 17.7563799,2.96889425 C10.7912433,2.96889425 5.51612641,6.01483573 5.51612641,9.77219496 C5.51612641,13.5295542 10.7912433,16.5754957 17.7563799,16.5754957 Z" id="path-1"></path>
+        <filter x="-8.1%" y="-14.7%" width="116.3%" height="129.4%" filterUnits="objectBoundingBox" id="filter-2">
+            <feOffset dx="0" dy="4" in="SourceAlpha" result="shadowOffsetInner1"></feOffset>
+            <feComposite in="shadowOffsetInner1" in2="SourceAlpha" operator="arithmetic" k2="-1" k3="1" result="shadowInnerInner1"></feComposite>
+            <feColorMatrix values="0 0 0 0 0.0705882353   0 0 0 0 0.0784313725   0 0 0 0 0.0980392157  0 0 0 1 0" type="matrix" in="shadowInnerInner1"></feColorMatrix>
+        </filter>
+        <filter x="-34.6%" y="-61.1%" width="169.1%" height="222.3%" filterUnits="objectBoundingBox" id="filter-3">
+            <feGaussianBlur stdDeviation="1.36363636" in="SourceGraphic"></feGaussianBlur>
+        </filter>
+        <radialGradient cx="90.3441797%" cy="50.0000003%" fx="90.3441797%" fy="50.0000003%" r="90.5417927%" gradientTransform="translate(0.903442,0.500000),scale(0.997817,1.000000),rotate(179.999757),translate(-0.903442,-0.500000)" id="radialGradient-4">
+            <stop stop-color="#66CC88" offset="0%"></stop>
+            <stop stop-color="#50B371" offset="41.1291174%"></stop>
+            <stop stop-color="#39804B" offset="100%"></stop>
+        </radialGradient>
+        <radialGradient cx="35.5723196%" cy="0%" fx="35.5723196%" fy="0%" r="76.5742876%" gradientTransform="translate(0.355723,0.000000),scale(0.997817,1.000000),rotate(79.115704),translate(-0.355723,-0.000000)" id="radialGradient-5">
+            <stop stop-color="#FFFFFF" offset="0%"></stop>
+            <stop stop-color="#FDFDFE" offset="41.1291174%"></stop>
+            <stop stop-color="#E8EAED" offset="100%"></stop>
+        </radialGradient>
+    </defs>
+    <g id="体验后修改版" stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
+        <g id="不同状态" transform="translate(-78.000000, -1136.000000)">
+            <g id="编组备份-2" transform="translate(38.000000, 1026.000000)">
+                <g id="编组-5" transform="translate(40.000000, 110.000000)">
+                    <rect id="矩形" x="0" y="0" width="72" height="72"></rect>
+                    <g id="2.5D图标/脆弱性查询" transform="translate(0.000000, 3.000000)">
+                        <g id="编组-2" transform="translate(7.000000, 3.000000)">
+                            <g id="编组" transform="translate(10.847510, 36.098222)" fill-rule="nonzero">
+                                <g>
+                                    <g transform="translate(1.536984, 0.994950)" fill="#BCBEFF" id="椭圆形">
+                                        <ellipse cx="16.9433382" cy="9.74666036" rx="16.9433382" ry="9.74666036"></ellipse>
+                                    </g>
+                                    <g>
+                                        <path d="M35.6626985,15.6188583 L35.6626985,9.24769018 L34.2348891,10.2936732 C33.3306099,9.05751145 31.9979878,7.86889433 30.2846165,6.87045595 C23.1455695,2.73406839 12.5928472,2.73406839 5.40620661,6.87045595 C3.64524169,7.86889433 2.36021323,9.05751145 1.45593395,10.2936732 L0.0757181979,9.24769018 L0,15.6188583 C0.0757181979,17.5496351 1.83668312,19.7550655 5.40620661,21.7994869 C12.5452536,25.9358745 23.0979758,25.9358745 30.2846165,21.7994869 C33.9017336,19.8026102 35.6626985,17.9759469 35.6626985,15.6188583 Z" id="路径" fill="#C0C4CC"></path>
+                                        <path d="M17.7841673,19.0178739 C27.9039867,19.0178739 35.6626985,14.7605778 35.6626985,9.50893693 C35.6626985,4.25729608 27.9039867,0 17.7841673,0 C7.66434787,0 0,4.25729608 0,9.50893693 C0,14.7605778 7.66434787,19.0178739 17.7841673,19.0178739 Z" id="椭圆形" fill="#F2F4F7"></path>
+                                        <g id="椭圆形">
+                                            <use fill="#3E4559" xlink:href="#path-1"></use>
+                                            <use fill="black" fill-opacity="1" filter="url(#filter-2)" xlink:href="#path-1"></use>
+                                        </g>
+                                    </g>
+                                </g>
+                            </g>
+                            <g id="编组-3" transform="translate(28.636364, 16.972723)" fill-rule="nonzero">
+                                <polygon id="路径" fill="#DDDFE6" points="8.30559683 19.2074059 1.72252784e-14 14.5948917 1.72252784e-14 4.79783957 8.30559683 9.50068504"></polygon>
+                                <polygon id="路径" fill="#BFC3CC" points="16.5616784 14.3253731 8.30559683 19.2074059 8.30559683 9.50068504 16.6859288 4.61251422"></polygon>
+                                <polygon id="路径" fill="#EBECF0" points="8.2983847 9.50676224 0 4.79783957 8.26728873 0 16.6859288 4.61251422"></polygon>
+                            </g>
+                            <g id="编组-3" transform="translate(15.885398, 18.967355)" fill-rule="nonzero">
+                                <polygon id="路径" fill="#DDDFE6" points="6.37991295 14.821971 0 11.1334481 0 3.70239684 6.37991295 7.33148863"></polygon>
+                                <polygon id="路径" fill="#BFC3CC" points="12.750966 11.1334481 6.37991295 14.821971 6.37991295 7.33148863 12.750966 3.63822915"></polygon>
+                                <polygon id="路径" fill="#F3F5F7" points="6.3743475 7.33617829 0 3.70239684 6.35035135 0 12.750966 3.63822915"></polygon>
+                            </g>
+                            <g id="编组-3" transform="translate(23.059517, 9.475186)">
+                                <polygon id="路径" fill="#1A73E8" opacity="0.240285" filter="url(#filter-3)" points="9.21745279 14.904637 2.84957426 11.5029867 8.48919352 8.21339588 14.6857589 11.5590164"></polygon>
+                                <polygon id="路径" fill="#1A73E8" points="5.57684698 12.9562684 0 9.73203506 7.92517623e-14 3.23636087 5.57684698 6.40864391"></polygon>
+                                <polygon id="路径" fill="#1765CC" fill-rule="nonzero" points="11.1459493 9.66311533 5.57684698 12.9562684 5.57684698 6.40864391 11.2297618 3.1113505"></polygon>
+                                <polygon id="路径" fill="#61A2F6" fill-rule="nonzero" points="5.57198208 6.41274326 -3.98961284e-14 3.23636087 5.55100643 0 11.2297618 3.1113505"></polygon>
+                            </g>
+                            <g id="编组-3" transform="translate(20.454545, 30.021959)">
+                                <polygon id="路径" fill="#1A73E8" points="8.18181818 19.2074059 0 14.4275452 0 4.79783957 8.18181818 9.50068504"></polygon>
+                                <polygon id="路径" fill="#1765CC" fill-rule="nonzero" points="16.5236445 14.3253731 8.18181818 19.2074059 8.18181818 9.50068504 16.6478949 4.61251422"></polygon>
+                                <polygon id="路径" fill="#61A2F6" fill-rule="nonzero" points="8.18181818 9.50676224 0 4.79783957 8.18181818 0 16.6478949 4.61251422"></polygon>
+                            </g>
+                            <path d="M16.1663291,24.1676941 C11.3105266,26.2823236 8.18181818,29.6026549 8.18181818,33.3361735 C8.18181818,39.7236842 17.3396301,44.9017847 28.6363636,44.9017847 C39.9330972,44.9017847 49.0909091,39.7236842 49.0909091,33.3361735 C49.0909091,30.9112484 47.7710575,28.6606272 45.5153874,26.8014536" id="路径" stroke="#C0C4CC" stroke-width="1.09090909"></path>
+                            <path d="M28.6363636,34.0165036 C44.4517906,34.0165036 57.2727273,26.4016499 57.2727273,17.0082518 C57.2727273,8.02356214 45.5432013,0.66601432 30.6829435,0.0427671127 C30.0069588,0.0144159512 29.3244957,0 28.6363636,0 C22.4291313,0 16.683171,1.17299382 11.9925664,3.16613192 C4.73196474,6.25131673 0,11.3015708 0,17.0082518 C0,26.4016499 12.8209367,34.0165036 28.6363636,34.0165036 Z" id="椭圆形" stroke="#E6E8EC" stroke-width="1.5"></path>
+                            <ellipse id="椭圆形" fill="url(#radialGradient-4)" cx="2.72727273" cy="23.1312224" rx="2.72727273" ry="2.72132029"></ellipse>
+                            <ellipse id="椭圆形" fill="url(#radialGradient-5)" cx="55.9090909" cy="13.6066014" rx="4.09090909" ry="4.08198043"></ellipse>
+                            <g id="编组-3" transform="translate(31.363636, 0.043524)">
+                                <polygon id="路径" fill="#50B371" points="4.1154091 9.56101985 0 7.18171141 0 2.38825792 4.1154091 4.72922989"></polygon>
+                                <polygon id="路径" fill="#39804B" fill-rule="nonzero" points="8.22510302 7.1308524 4.1154091 9.56101985 4.1154091 4.72922989 8.2869521 2.29600708"></polygon>
+                                <polygon id="路径" fill="#66CC88" fill-rule="nonzero" points="4.11181906 4.73225498 0 2.38825792 4.09634017 0 8.2869521 2.29600708"></polygon>
+                            </g>
+                        </g>
+                    </g>
+                </g>
+            </g>
+        </g>
+    </g>
+</svg>
