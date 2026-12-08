@@ -229,8 +229,9 @@ fn run_loop(
     }
 
     // 启动即报到：否则一台没有新命中的机器要等到下次落盘命中才会
-    // 出现在服务端「终端」页。
+    // 出现在服务端「终端」页。同时补传本地尚未成功上报的历史敏感记录。
     scanner.heartbeat();
+    scanner.replay_unreported();
 
     let debounce = Duration::from_millis(active_config.watch.debounce_ms.max(200));
     let max_pending = active_config.watch.max_pending.max(100);
@@ -296,9 +297,10 @@ fn run_loop(
             last_log_prune = Instant::now();
         }
 
-        // 「终端在线」心跳：没有新命中的机器也要让服务端看见。
+        // 「终端在线」心跳：没有新命中的机器也要让服务端看见，并顺带补传未上报记录。
         if last_heartbeat.elapsed() >= heartbeat_interval {
             scanner.heartbeat();
+            scanner.replay_unreported();
             last_heartbeat = Instant::now();
         }
 

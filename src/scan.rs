@@ -166,6 +166,29 @@ impl Scanner {
         }
     }
 
+    /// 补传本地已入库但尚未成功上报给服务端的敏感记录。
+    ///
+    /// 解决客户端重启自启动、开机网络尚未就绪或服务端短暂离线后，
+    /// 因文件未发生修改而被 `unchanged` 跳过扫描、导致历史命中永不上报的问题。
+    pub fn replay_unreported(&self) -> usize {
+        let Some(forwarder) = &self.forwarder else {
+            return 0;
+        };
+        let Ok(pending) = self.store.unreported_findings(500) else {
+            return 0;
+        };
+        if pending.is_empty() {
+            return 0;
+        }
+        let count = pending.len();
+        tracing::info!(count, "检测到本地有未上报的敏感文件记录，开始自动补传");
+        for finding in pending {
+            let path = finding.path.clone();
+            forwarder.submit(&path, vec![finding]);
+        }
+        count
+    }
+
     /// Attach live progress counters (used by the local web console).
     pub fn set_progress(&mut self, progress: Arc<ScanProgress>) {
         self.progress = Some(progress);
@@ -401,7 +424,10 @@ impl Scanner {
                     chars = content.text.chars().count(),
                     "开始检测文件内容"
                 );
-                let findings = self.detector.detect(&content.text, path);
+                let raw_findings = self.detector.detect(&content.text, path);
+                let findings: Vec<Finding> = crate::model::collapse_file_findings(&raw_findings)
+                    .into_iter()
+                    .collect();
                 let db_findings: std::borrow::Cow<'_, [Finding]> =
                     if !self.config.storage.store_raw_match
                         && findings.iter().any(|f| f.raw.is_some())

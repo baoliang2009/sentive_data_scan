@@ -266,6 +266,8 @@ impl Store {
         content_hash: &str,
         findings: &[Finding],
     ) -> Result<SaveOutcome> {
+        let collapsed = crate::model::collapse_file_findings(findings);
+        let findings: &[Finding] = collapsed.as_slice();
         let key = path_to_key(path);
         let now = now_ts();
         let mut conn = self.conn()?;
@@ -720,6 +722,50 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// 查询本地已发现但尚未成功上报给服务端的命中记录（用于启动/重连后自动补传）。
+    pub fn unreported_findings(&self, limit: usize) -> Result<Vec<Finding>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT f.path, f.rule_id, f.rule_name, f.category, f.severity,
+                    f.masked, f.match_hash, f.line, f.snippet, f.raw_match
+             FROM findings f
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM reported_events r
+                 WHERE r.path = f.path
+                   AND r.rule_id = f.rule_id
+                   AND r.match_hash = f.match_hash
+                   AND r.status = 'sent'
+             )
+             ORDER BY f.detected_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], |row| {
+            let path: String = row.get(0)?;
+            let severity_str: String = row.get(4)?;
+            let line = row.get::<_, i64>(7)?.max(0) as usize;
+            Ok(Finding {
+                rule_id: row.get(1)?,
+                rule_name: row.get(2)?,
+                category: row.get(3)?,
+                severity: severity_str.parse().unwrap_or(Severity::Medium),
+                path: PathBuf::from(path),
+                line,
+                column: 1,
+                masked: row.get(5)?,
+                snippet: row.get(8)?,
+                match_hash: row.get(6)?,
+                raw: row.get(9)?,
+                start: 0,
+                end: 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 /// Open a connection and apply pragmas.
@@ -836,14 +882,30 @@ mod tests {
                 &[finding("password", "h1"), finding("token", "h2")],
             )
             .unwrap();
-        assert_eq!(second.new_findings, 1);
+        assert_eq!(second.new_findings, 0);
+        let third = store
+            .save_file(
+                Path::new("b.txt"),
+                10,
+                102,
+                "hash2",
+                &[finding("token", "h3")],
+            )
+            .unwrap();
+        assert_eq!(third.new_findings, 1);
+
         let stored = store.recent_findings(None, 10, true).unwrap();
         assert_eq!(stored.len(), 2);
         let acked = stored
             .iter()
-            .find(|item| item.rule_id == "password")
+            .find(|item| item.path.ends_with("a.txt"))
             .unwrap();
         assert!(acked.acknowledged);
+        let fresh = stored
+            .iter()
+            .find(|item| item.path.ends_with("b.txt"))
+            .unwrap();
+        assert!(!fresh.acknowledged);
     }
 
     #[test]

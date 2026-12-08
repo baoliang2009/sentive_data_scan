@@ -52,10 +52,26 @@ fn end_to_end_scan_dedupe_and_report() -> anyhow::Result<()> {
     let first = scanner.scan_roots(std::slice::from_ref(&docs), false);
     assert_eq!(first.files_scanned, 2);
     assert_eq!(first.new_findings, first.findings);
-    assert!(first.findings >= 6, "expected at least 6 findings");
+    assert_eq!(
+        first.findings, 1,
+        "one file should produce one finding record"
+    );
 
     let findings = store.recent_findings(None, 100, true)?;
-    let ids: Vec<&str> = findings.iter().map(|item| item.rule_id.as_str()).collect();
+    assert_eq!(findings.len(), 1);
+    // `private_key` is Critical, so it wins as the representative finding for `secret.txt`.
+    assert_eq!(findings[0].rule_id, "private_key");
+    assert!(
+        findings[0].snippet.contains("（该文件共 "),
+        "representative snippet should summarize total hit count: {}",
+        findings[0].snippet
+    );
+
+    // Direct detector.detect (used by rule testing) still returns all rule hits and span dedupe.
+    let secret_text = std::fs::read_to_string(docs.join("secret.txt"))?;
+    let raw_hits = Detector::new(RuleSet::build(&config.rules)?, &config)
+        .detect(&secret_text, &docs.join("secret.txt"));
+    let ids: Vec<&str> = raw_hits.iter().map(|item| item.rule_id.as_str()).collect();
     assert!(ids.contains(&"cn_id_card"));
     assert!(ids.contains(&"cn_mobile"));
     assert!(ids.contains(&"email"));
@@ -82,19 +98,21 @@ fn end_to_end_scan_dedupe_and_report() -> anyhow::Result<()> {
     // Changing detection rules must invalidate the ledger and re-scan files
     // whose size/mtime did not change.
     let mut changed_config = config.clone();
-    changed_config.rules.disabled.push("cn_mobile".to_string());
+    changed_config
+        .rules
+        .disabled
+        .push("private_key".to_string());
     let changed_rules = RuleSet::build(&changed_config.rules)?;
     let changed_scanner = Scanner::new(Arc::new(changed_config), store.clone(), changed_rules)?;
     let third = changed_scanner.scan_roots(std::slice::from_ref(&docs), false);
     assert_eq!(third.files_scanned, 2);
     let remaining = store.recent_findings(None, 100, true)?;
-    assert!(!remaining.iter().any(|item| item.rule_id == "cn_mobile"));
+    assert!(!remaining.iter().any(|item| item.rule_id == "private_key"));
 
     let report_path = dir.path().join("report.html");
     report::export(&store, &config, "html", Some(&report_path), 30)?;
     let html = std::fs::read_to_string(&report_path)?;
     assert!(html.contains("DataSentinel 敏感数据报告"));
-    assert!(html.contains("110105********002X"));
     assert!(!html.contains("11010519491231002X"));
     assert!(!html.contains("a8F#k2Lm9Qz!"));
 

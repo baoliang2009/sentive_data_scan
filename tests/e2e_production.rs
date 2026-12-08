@@ -271,9 +271,9 @@ fn tc_func_02_end_to_end_scan_mask_syslog_and_server_ingest() -> Result<()> {
     let scanner = Scanner::new(Arc::clone(&cfg), Arc::clone(&store), rules)?;
 
     let summary = scanner.scan_roots(&[scan_dir], false);
-    assert!(
-        summary.findings >= 3,
-        "文本与 docx 应共检出至少 3 处敏感数据"
+    assert_eq!(
+        summary.findings, 2,
+        "文本与 docx 应各自汇总为 1 条敏感数据记录（共 2 条）"
     );
     scanner.flush_syslog();
 
@@ -282,7 +282,7 @@ fn tc_func_02_end_to_end_scan_mask_syslog_and_server_ingest() -> Result<()> {
             .store
             .events(&EventFilter::default())
             .unwrap_or_default();
-        total >= 3 && !events.is_empty()
+        total == 2 && events.len() == 2
     });
     assert!(ok, "服务端应在 5 秒内接收并入库 syslog 上报告警");
 
@@ -462,21 +462,20 @@ fn tc_func_05_remote_delete_file_end_to_end_and_store_cleanup() -> Result<()> {
 fn tc_func_06_client_store_pagination_and_like_escape() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Store::open(&dir.path().join("client.db"))?;
-    let path = dir.path().join("batch_100%_real.txt");
-    let mut findings = Vec::new();
     for i in 0..550usize {
+        let path = dir.path().join(format!("batch_100%_{i}.txt"));
         let sev = if i % 5 == 0 {
             Severity::Critical
         } else {
             Severity::Medium
         };
-        findings.push(Finding {
+        let f = Finding {
             rule_id: "cn.phone".to_string(),
             rule_name: "手机号".to_string(),
             category: "pii".to_string(),
             severity: sev,
             path: path.clone(),
-            line: i + 1,
+            line: 1,
             column: 1,
             match_hash: format!("mh-{i}"),
             raw: Some(format!("1380000{i:04}")),
@@ -484,9 +483,9 @@ fn tc_func_06_client_store_pagination_and_like_escape() -> Result<()> {
             snippet: format!("138****{i:04}"),
             start: 0,
             end: 11,
-        });
+        };
+        store.save_file(&path, 1024, 100, &format!("hash-{i}"), &[f])?;
     }
-    store.save_file(&path, 1024, 100, "hash550", &findings)?;
 
     // 验证超过 500 条后的真实分页
     let (p1, total1, counts) = store.query_findings_page("open", "all", "all", "", 500, 0)?;

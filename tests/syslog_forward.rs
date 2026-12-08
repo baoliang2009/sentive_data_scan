@@ -46,12 +46,15 @@ fn scan_forwards_masked_findings_over_syslog() -> anyhow::Result<()> {
     let rules = RuleSet::build(&config.rules)?;
     let scanner = Scanner::new(Arc::new(config.clone()), store, rules)?;
     let summary = scanner.scan_roots(std::slice::from_ref(&docs), false);
-    assert_eq!(summary.findings, 2, "只应有身份证与手机命中");
+    assert_eq!(
+        summary.findings, 1,
+        "同一文件多条命中应收敛为 1 条代表性记录"
+    );
     scanner.flush_syslog();
 
     let mut received = Vec::new();
     let mut buffer = [0u8; 8192];
-    while received.len() < 2 {
+    while received.is_empty() {
         match server.recv_from(&mut buffer) {
             Ok((len, _)) => received.push(String::from_utf8_lossy(&buffer[..len]).into_owned()),
             Err(error) => panic!("没有收到 syslog 报文: {error}"),
@@ -62,7 +65,6 @@ fn scan_forwards_masked_findings_over_syslog() -> anyhow::Result<()> {
     // RFC 5424 头 + structured-data
     assert!(joined.contains("DataSentinel"), "{joined}");
     assert!(joined.contains("event=\"cn_id_card\""), "{joined}");
-    assert!(joined.contains("event=\"cn_mobile\""), "{joined}");
     // 默认只发脱敏值：原文绝不能出现在报文里
     assert!(!joined.contains("320102198001010016"), "{joined}");
     assert!(!joined.contains("19912345678"), "{joined}");
@@ -407,5 +409,69 @@ fn heartbeat_registers_agent_without_any_finding() -> anyhow::Result<()> {
         .events(&data_sentinel::server::store::EventFilter::default())?
         .0
         .is_empty());
+    Ok(())
+}
+
+#[test]
+fn replay_unreported_uploads_previously_scanned_unchanged_files() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let docs = dir.path().join("docs");
+    std::fs::create_dir_all(&docs)?;
+    std::fs::write(docs.join("leak.txt"), "身份证：320102198001010016\n")?;
+
+    let db_path = dir.path().join("sentinel.db");
+
+    // 1. 模拟首次扫描时未开启 syslog（或网络/服务端不可达），仅本地落库。
+    let mut offline_cfg = Config::default();
+    offline_cfg.scan.threads = 1;
+    offline_cfg.scan.full_scan_interval_hours = 0;
+    offline_cfg.scan.use_default_excludes = false;
+    offline_cfg.scan.exclude_globs.clear();
+    offline_cfg.scan.exclude_extensions.clear();
+    offline_cfg.storage.database = db_path.clone();
+    offline_cfg.notify.enabled = false;
+    offline_cfg.syslog.enabled = false;
+
+    let store = Arc::new(Store::open(&db_path)?);
+    let rules = RuleSet::build(&offline_cfg.rules)?;
+    let offline_scanner = Scanner::new(Arc::new(offline_cfg.clone()), Arc::clone(&store), rules)?;
+    let first = offline_scanner.scan_roots(std::slice::from_ref(&docs), false);
+    assert_eq!(first.findings, 1);
+    assert_eq!(store.unreported_findings(10)?.len(), 1);
+
+    // 2. 模拟重启自启动：启用 syslog，文件未修改，scan_roots(false) 会跳过该文件，
+    //    但 replay_unreported() 应主动将本地未上报的敏感信息上传。
+    let server = UdpSocket::bind("127.0.0.1:0")?;
+    server.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let server_addr = server.local_addr()?.to_string();
+
+    let mut online_cfg = offline_cfg;
+    online_cfg.syslog = SyslogConfig {
+        enabled: true,
+        protocol: "udp".to_string(),
+        server: server_addr,
+        min_severity: Severity::Medium,
+        ..SyslogConfig::default()
+    };
+
+    let online_rules = RuleSet::build(&online_cfg.rules)?;
+    let online_scanner = Scanner::new(Arc::new(online_cfg), Arc::clone(&store), online_rules)?;
+
+    let rescan = online_scanner.scan_roots(std::slice::from_ref(&docs), false);
+    assert_eq!(rescan.files_scanned, 0);
+    assert_eq!(rescan.files_unchanged, 1);
+
+    assert_eq!(online_scanner.replay_unreported(), 1);
+    online_scanner.flush_syslog();
+
+    let mut buffer = [0u8; 8192];
+    let (len, _) = server.recv_from(&mut buffer)?;
+    let msg = String::from_utf8_lossy(&buffer[..len]);
+    assert!(msg.contains("event=\"cn_id_card\""), "{msg}");
+    assert!(msg.contains("320102********0016"), "{msg}");
+
+    // 3. 已成功送达并记录在 reported_events 后，再次补传应返回 0，不重复上报。
+    assert_eq!(store.unreported_findings(10)?.len(), 0);
+    assert_eq!(online_scanner.replay_unreported(), 0);
     Ok(())
 }

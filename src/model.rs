@@ -167,3 +167,74 @@ pub fn category_label(category: &str) -> &'static str {
         _ => "其他",
     }
 }
+
+/// 将单个文件的多条敏感数据命中收敛为 1 条代表性记录。
+///
+/// 优先选择风险等级最高（`Critical > High > Medium > Low > Info`）的命中；
+/// 同等级下取行号/列号最靠前的一条。若总命中数大于 1，则在 `snippet` 末尾标注总命中数。
+pub fn collapse_file_findings(findings: &[Finding]) -> Option<Finding> {
+    let mut best = findings.first()?;
+    for item in &findings[1..] {
+        if item.severity > best.severity
+            || (item.severity == best.severity
+                && (item.line, item.column) < (best.line, best.column))
+        {
+            best = item;
+        }
+    }
+    let mut collapsed = best.clone();
+    if findings.len() > 1 && !collapsed.snippet.contains("（该文件共 ") {
+        if !collapsed.snippet.is_empty() {
+            collapsed.snippet.push(' ');
+        }
+        collapsed
+            .snippet
+            .push_str(&format!("（该文件共 {} 处命中）", findings.len()));
+    }
+    Some(collapsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(rule_id: &str, severity: Severity, line: usize, column: usize) -> Finding {
+        Finding {
+            rule_id: rule_id.to_string(),
+            rule_name: rule_id.to_string(),
+            category: "identity".to_string(),
+            severity,
+            path: PathBuf::from("demo.txt"),
+            line,
+            column,
+            masked: "m".to_string(),
+            snippet: "snip".to_string(),
+            match_hash: format!("h-{rule_id}-{line}"),
+            raw: None,
+            start: 0,
+            end: 1,
+        }
+    }
+
+    #[test]
+    fn collapse_file_findings_picks_highest_severity_and_summarizes() {
+        assert!(collapse_file_findings(&[]).is_none());
+
+        let single = collapse_file_findings(&[sample("r1", Severity::Low, 5, 1)]).unwrap();
+        assert_eq!(single.rule_id, "r1");
+        assert_eq!(single.snippet, "snip");
+
+        let hits = vec![
+            sample("low_rule", Severity::Low, 1, 1),
+            sample("high_later", Severity::High, 10, 5),
+            sample("high_earlier", Severity::High, 3, 2),
+        ];
+        let collapsed = collapse_file_findings(&hits).unwrap();
+        assert_eq!(collapsed.rule_id, "high_earlier");
+        assert!(collapsed.snippet.contains("（该文件共 3 处命中）"));
+
+        // 二次收敛不会重复拼接计数后缀。
+        let twice = collapse_file_findings(&[collapsed]).unwrap();
+        assert_eq!(twice.snippet.matches("（该文件共 ").count(), 1);
+    }
+}

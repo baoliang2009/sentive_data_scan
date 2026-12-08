@@ -382,15 +382,48 @@ impl ServerStore {
             ],
         )?;
 
+        // 同一批次内，相同文件路径只保留风险最高的一条代表性记录。
+        let mut per_file: Vec<&IncomingFinding> = Vec::with_capacity(batch.findings.len());
+        let mut path_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for finding in &batch.findings {
+            let path_key = finding.path.trim().to_string();
+            if path_key.is_empty() {
+                per_file.push(finding);
+                continue;
+            }
+            let sev = finding
+                .severity
+                .trim()
+                .parse::<Severity>()
+                .unwrap_or(Severity::Medium);
+            if let Some(&idx) = path_index.get(&path_key) {
+                let prev_sev = per_file[idx]
+                    .severity
+                    .trim()
+                    .parse::<Severity>()
+                    .unwrap_or(Severity::Medium);
+                if sev > prev_sev {
+                    per_file[idx] = finding;
+                }
+            } else {
+                path_index.insert(path_key, per_file.len());
+                per_file.push(finding);
+            }
+        }
+
         let mut inserted = 0usize;
         {
+            let mut exists_stmt = tx.prepare(
+                "SELECT 1 FROM events WHERE agent_id = ?1 AND path = ?2 AND file_deleted = 0 LIMIT 1",
+            )?;
             let mut stmt = tx.prepare(
                 "INSERT OR IGNORE INTO events(
                     agent_id, hostname, username, rule_id, rule_name, category, severity,
                     masked, matched, file_name, path, line, column_no, snippet, match_hash, event_time, received_at
                  ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             )?;
-            for finding in &batch.findings {
+            for finding in per_file {
                 let severity = finding
                     .severity
                     .trim()
@@ -403,6 +436,14 @@ impl ServerStore {
                     finding.matched.trim()
                 };
                 let path = finding.path.trim();
+                if !path.is_empty()
+                    && exists_stmt
+                        .query_row(params![agent_id, path], |_| Ok(true))
+                        .optional()?
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
                 let file_name = extract_file_name(&finding.file_name, path);
                 // match_hash 缺失时用内容摘要兜底，保证去重仍然有效。
                 let match_hash = if finding.match_hash.trim().is_empty() {
@@ -1310,4 +1351,64 @@ fn insert_command_tx(
         created_at: now,
         updated_at: now,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_finding(rule_id: &str, severity: &str, path: &str, hash: &str) -> IncomingFinding {
+        IncomingFinding {
+            rule_id: rule_id.to_string(),
+            rule_name: rule_id.to_string(),
+            category: "identity".to_string(),
+            severity: severity.to_string(),
+            masked: "***".to_string(),
+            matched: "***".to_string(),
+            file_name: String::new(),
+            path: path.to_string(),
+            line: 1,
+            column: 1,
+            snippet: "snip".to_string(),
+            match_hash: hash.to_string(),
+            time: "2026-12-03T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn ingest_dedupes_same_file_until_deleted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ServerStore::open(&dir.path().join("srv.db"))?;
+        let batch1 = IncomingBatch {
+            agent_id: "agent-1".to_string(),
+            hostname: "host-1".to_string(),
+            username: "user-1".to_string(),
+            platform: "linux".to_string(),
+            version: "0.3.1".to_string(),
+            rule_revision: 1,
+            findings: vec![
+                mk_finding("low", "low", "/tmp/a.txt", "h1"),
+                mk_finding("crit", "critical", "/tmp/a.txt", "h2"),
+            ],
+        };
+        assert_eq!(store.ingest(&batch1, "127.0.0.1")?, 1);
+        let (events, total) = store.events(&EventFilter::default())?;
+        assert_eq!(total, 1);
+        assert_eq!(events[0].rule_id, "crit");
+
+        // 同一终端同一未删除文件再次上报不同命中，不再新增重复记录。
+        let batch2 = IncomingBatch {
+            findings: vec![mk_finding("high", "high", "/tmp/a.txt", "h3")],
+            ..batch1.clone()
+        };
+        assert_eq!(store.ingest(&batch2, "127.0.0.1")?, 0);
+        assert_eq!(store.events(&EventFilter::default())?.1, 1);
+
+        // 标记文件已删除后，重新出现的同路径文件可以正常记录新告警。
+        let cmd = store.enqueue_delete_file(events[0].id, "admin")?;
+        store.ack_command("agent-1", cmd.id, "done", "deleted")?;
+        assert_eq!(store.ingest(&batch2, "127.0.0.1")?, 1);
+        assert_eq!(store.events(&EventFilter::default())?.1, 2);
+        Ok(())
+    }
 }
