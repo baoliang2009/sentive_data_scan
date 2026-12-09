@@ -15,7 +15,7 @@ pub fn tomlpatch_set_key(text: &str, section: &str, key: &str, value: &str) -> S
     crate::tomlpatch::set_key(text, section, key, &crate::tomlpatch::toml_quote(value))
 }
 
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64};
@@ -28,6 +28,17 @@ use crate::scan::ScanProgress;
 use crate::util::{now_ts, sha256_hex_str, ConnectionLimiter};
 
 pub const DEFAULT_PORT: u16 = 7419;
+
+/// 本地控制台只绑定 IPv4 回环地址，外部机器无法建立连接。
+pub const BIND_ADDR: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+/// 本地控制台只接受来自 `127.0.0.1` 的连接。
+///
+/// 绑定回环地址本身已经隔离了外部主机；这里在 accept 之后再做一次对端地址
+/// 校验，避免以后有人把监听地址改成 `0.0.0.0` 时静默暴露整个控制台和 API。
+pub fn is_local_addr(addr: SocketAddr) -> bool {
+    matches!(addr.ip(), IpAddr::V4(ip) if ip == Ipv4Addr::LOCALHOST)
+}
 
 /// 本地控制台同时处理的连接数上限。
 ///
@@ -171,6 +182,18 @@ pub fn run(
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
+                let peer = match stream.peer_addr() {
+                    Ok(peer) => peer,
+                    Err(error) => {
+                        tracing::debug!(error = %error, "无法获取控制台连接来源，已断开");
+                        continue;
+                    }
+                };
+                if !is_local_addr(peer) {
+                    tracing::warn!(peer = %peer, "拒绝非本机地址访问本地控制台");
+                    server::reject_non_local(stream);
+                    continue;
+                }
                 let Some(slot) = CONNECTION_LIMITER.try_acquire() else {
                     crate::server::http::reject_overloaded(stream);
                     continue;
@@ -200,13 +223,13 @@ fn bind(preferred: u16) -> Result<TcpListener> {
     if preferred != 0 {
         for offset in 0..10u16 {
             let port = preferred.saturating_add(offset);
-            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            if let Ok(listener) = TcpListener::bind((BIND_ADDR, port)) {
                 return Ok(listener);
             }
         }
         eprintln!("端口 {preferred} 已被占用，改用系统分配的随机端口。");
     }
-    TcpListener::bind(("127.0.0.1", 0)).context("无法在 127.0.0.1 上启动控制台端口")
+    TcpListener::bind((BIND_ADDR, 0)).context("无法在 127.0.0.1 上启动控制台端口")
 }
 
 fn random_token() -> String {
@@ -314,4 +337,19 @@ pub fn open_path(path: &PathBuf) -> Result<()> {
         return Ok(());
     }
     spawn_and_reap(Command::new("gio").arg("open").arg(path)).context("无法打开文件管理器")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_ipv4_loopback_is_allowed() {
+        assert!(is_local_addr("127.0.0.1:7419".parse().unwrap()));
+        assert!(!is_local_addr("127.0.0.2:7419".parse().unwrap()));
+        assert!(!is_local_addr("192.168.1.8:7419".parse().unwrap()));
+        assert!(!is_local_addr("10.0.0.5:7419".parse().unwrap()));
+        assert!(!is_local_addr("[::1]:7419".parse().unwrap()));
+        assert!(!is_local_addr("[::ffff:127.0.0.1]:7419".parse().unwrap()));
+    }
 }

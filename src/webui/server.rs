@@ -52,7 +52,35 @@ impl Request {
 
 pub type Response = (u16, &'static str, Vec<u8>);
 
+/// 拒绝不是从本机 `127.0.0.1` 发起的连接。
+///
+/// `webui::run` 在 accept 阶段已经过滤了一次；这里再校验一次，保证即使调用方
+/// 直接拿 `handle_connection` 处理连接，也不会把控制台/API 暴露给外部地址。
+pub fn reject_non_local(mut stream: TcpStream) {
+    let body = "{\"error\":\"本地控制台仅允许 127.0.0.1 访问\"}";
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    respond(
+        &mut stream,
+        403,
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+    );
+}
+
 pub fn handle_connection(mut stream: TcpStream, ctx: Arc<AppContext>) {
+    match stream.peer_addr() {
+        Ok(peer) if super::is_local_addr(peer) => {}
+        Ok(peer) => {
+            tracing::warn!(peer = %peer, "拒绝非本机地址访问本地控制台");
+            reject_non_local(stream);
+            return;
+        }
+        Err(error) => {
+            tracing::debug!(error = %error, "无法获取控制台连接来源，已断开");
+            return;
+        }
+    }
+
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_nodelay(true);
