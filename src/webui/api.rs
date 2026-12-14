@@ -154,6 +154,7 @@ fn overview(ctx: &AppContext) -> Response {
         "watch": {
             "enabled": config.watch.enabled,
             "running": ctx.watch_active,
+            "external": ctx.watch_external,
             "interval_hours": config.scan.full_scan_interval_hours,
             "debounce_ms": config.watch.debounce_ms,
         },

@@ -84,7 +84,7 @@ cargo build --release
 |---|---|
 | `sentinel ui [--port 7419] [--no-open] [--no-watch]` | 启动本地图形控制台（浏览器界面），默认同时运行落盘监控 |
 | `sentinel scan [--path ...] [--force] [--no-notify] [--json]` | 扫描目录，输出统计 |
-| `sentinel watch` / `sentinel daemon` | 落盘监控 + 启动对账 + 定时对账 |
+| `sentinel watch` / `sentinel daemon` | 落盘监控 + 启动对账 + 定时对账（已有实例运行时自动退出） |
 | `sentinel findings [--severity high] [--all] [--json]` | 查看命中记录 |
 | `sentinel report --format html\|json [--days 30] [--out FILE]` | 导出报告 |
 | `sentinel ack --all` / `--id 12 --id 15` | 确认命中，避免重复提醒 |
@@ -122,6 +122,7 @@ sentinel ui --no-watch      # 只提供控制台，不监听落盘（需要手�
 - **只监听回环地址**：绑定 `127.0.0.1`，并在 accept 后再次校验对端地址，非 `127.0.0.1` 的连接一律返回 403；同时用随机会话令牌校验 `X-Sentinel-Token`，其他网页或外部主机都无法驱动本机接口。
 - **改配置保留注释**：开关规则、修改设置只就地改写对应键值，不会冲掉 `config.toml` 里的注释；写入前备份为 `config.toml.bak`。
 - **控制台自带监控**：`sentinel ui` 默认在后台运行落盘监听与定时对账，不必再单独开 `daemon`；顶部「落盘监控运行中」是真实状态。只想查看历史时可加 `--no-watch`，长期无人值守仍建议 `autostart install`。
+- **同一用户只允许一个常驻实例**：`ui` 与 `daemon` 都会跑落盘监控，同时驻留会重复扫描、重复弹通知，并争抢同一个 SQLite 台账的写锁。启动时在数据目录抢 `sentinel.lock`（标准库 `File::try_lock`，Unix 走 `flock`、Windows 走 `LockFileEx`）：`daemon`/`watch` 抢不到就打印持锁进程并退出（退出码 0，避免 systemd 反复重启），`ui` 抢不到则自动降级为「只提供控制台」，顶部指示灯显示「落盘监控由其他实例接管」。进程被 kill 时锁由内核自动释放，不会出现「崩过一次就再也起不来」。
 
 ## 配置
 

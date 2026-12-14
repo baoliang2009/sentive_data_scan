@@ -11,6 +11,7 @@ use data_sentinel::cli::{
 };
 use data_sentinel::config::{self, expand_path, write_default_config, Config};
 use data_sentinel::detect::{Detector, ExtractOutcome};
+use data_sentinel::instance::{self, Acquire};
 use data_sentinel::model::{category_label, ScanSummary, Severity, StoredFinding};
 use data_sentinel::notify::Notifier;
 use data_sentinel::rules::RuleSet;
@@ -54,8 +55,28 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Ui(args) => {
             ensure_autostart_on_run(&config, &config_path);
+            // 常驻实例只允许一个：拿不到锁说明已有进程在负责落盘监控，
+            // 此时控制台照常提供（查看历史、手动扫描），但不再重复监听。
+            let (guard, watch_external) = match instance::acquire(&config.data_dir()) {
+                Ok(Acquire::Acquired(guard)) => (Some(guard), false),
+                Ok(Acquire::Busy(info)) => {
+                    eprintln!(
+                        "检测到已有 DataSentinel 实例在运行{}：本次控制台不再重复监听落盘变更，落盘监控由该实例负责。",
+                        info.describe()
+                    );
+                    (None, true)
+                }
+                Err(error) => {
+                    // 单实例是防重复，不该变成新的启动失败点。
+                    tracing::warn!(error = %error, "获取单实例锁失败，控制台按独立实例启动");
+                    (None, false)
+                }
+            };
             let watch_active = if args.no_watch {
                 tracing::info!("已通过 --no-watch 关闭后台落盘监控");
+                false
+            } else if watch_external {
+                tracing::info!("落盘监控已由其他实例运行，本次控制台不再启动监听");
                 false
             } else if !config.watch.enabled {
                 tracing::info!("配置 watch.enabled = false，控制台不会监听落盘变更");
@@ -70,7 +91,16 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
             };
-            data_sentinel::webui::run(cli.config.clone(), args.port, !args.no_open, watch_active)
+            let result = data_sentinel::webui::run(
+                cli.config.clone(),
+                args.port,
+                !args.no_open,
+                watch_active,
+                watch_external,
+            );
+            // 控制台退出（Ctrl+C）后才释放锁，避免运行期间被其他实例抢走。
+            drop(guard);
+            result
         }
         Command::Config(args) => handle_config(&config, &config_path, args.command),
         Command::Autostart(args) => handle_autostart(&config, &config_path, args.command),
@@ -100,6 +130,25 @@ fn run(cli: Cli) -> Result<()> {
         Command::Syslog(args) => handle_syslog(&config, args.command),
         Command::Watch(args) | Command::Daemon(args) => {
             ensure_autostart_on_run(&config, &config_path);
+            // 开机自启装的是 `daemon`，用户可能同时开着 `sentinel ui`。
+            // 已有实例时安静退出：报错会让 systemd 反复重启、日志刷屏。
+            let _guard: Option<instance::InstanceGuard> = match instance::acquire(
+                &config.data_dir(),
+            ) {
+                Ok(Acquire::Acquired(guard)) => Some(guard),
+                Ok(Acquire::Busy(info)) => {
+                    eprintln!(
+                        "已有 DataSentinel 实例在运行{}，本进程退出（同一用户只允许一个常驻实例）。",
+                        info.describe()
+                    );
+                    tracing::info!("检测到已运行的实例，本次监控启动跳过");
+                    return Ok(());
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "获取单实例锁失败，本次按单实例继续运行");
+                    None
+                }
+            };
             if args.no_startup_scan {
                 config.scan.scan_on_startup = false;
             }

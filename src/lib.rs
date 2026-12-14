@@ -13,6 +13,7 @@ pub mod config;
 pub mod crypto;
 pub mod detect;
 pub mod identity;
+pub mod instance;
 pub mod mdns;
 pub mod model;
 pub mod notify;

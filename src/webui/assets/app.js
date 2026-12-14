@@ -362,15 +362,20 @@
     var autostart = $('#chip-autostart');
     var watchRunning = overview.watch.running;
     if (watchRunning === undefined) watchRunning = overview.watch.enabled;
-    watch.className = 'chip ' + (watchRunning ? 'on' : 'off');
+    var watchExternal = !!overview.watch.external;
+    watch.className = 'chip ' + (watchRunning || watchExternal ? 'on' : 'off');
     watch.querySelector('span:last-child').textContent = watchRunning
       ? '落盘监控运行中'
-      : '落盘监控未运行';
+      : watchExternal
+        ? '落盘监控由其他实例接管'
+        : '落盘监控未运行';
     watch.title = watchRunning
       ? '本进程正在监听扫描目录，文件落盘后会立即检测并提醒'
-      : overview.watch.enabled
-        ? '配置已开启，但本进程没有运行监控：请用 sentinel ui（不带 --no-watch）或启动 sentinel daemon'
-        : '可在配置中开启 watch.enabled';
+      : watchExternal
+        ? '另一个 DataSentinel 实例正在监听落盘变更；本控制台不重复监听与提醒，避免重复通知'
+        : overview.watch.enabled
+          ? '配置已开启，但本进程没有运行监控：请用 sentinel ui（不带 --no-watch）或启动 sentinel daemon'
+          : '可在配置中开启 watch.enabled';
     autostart.className = 'chip ' + (overview.autostart.installed ? 'on' : 'off');
     autostart.querySelector('span:last-child').textContent = overview.autostart.installed
       ? '开机自启已安装'

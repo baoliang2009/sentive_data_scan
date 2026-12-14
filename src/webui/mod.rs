@@ -60,6 +60,9 @@ pub struct AppContext {
     /// Whether this process is running the filesystem watcher. The config only
     /// says it is allowed to; the console must not claim "监控中" otherwise.
     watch_active: bool,
+    /// 另一个 DataSentinel 实例正在跑落盘监控（单实例锁被它持有）。
+    /// 与 `watch_active` 互斥：本进程要么自己监听，要么交给别人。
+    watch_external: bool,
 }
 
 impl AppContext {
@@ -149,6 +152,7 @@ pub fn run(
     port: u16,
     open_browser: bool,
     watch_active: bool,
+    watch_external: bool,
 ) -> Result<()> {
     let (_config, path) = Config::load(config_path.as_deref())?;
     let listener = bind(port)?;
@@ -161,6 +165,7 @@ pub fn run(
         autostart_cache: Mutex::new(None),
         store_cache: Mutex::new(None),
         watch_active,
+        watch_external,
     });
 
     let url = format!("http://127.0.0.1:{}/", address.port());
@@ -168,6 +173,8 @@ pub fn run(
     println!("  配置文件：{}", context.config_path.display());
     if watch_active {
         println!("  落盘监控：已启用（文件落到扫描目录会立即检测并提醒）");
+    } else if watch_external {
+        println!("  落盘监控：由另一个正在运行的实例负责，本进程不重复监听");
     } else {
         println!("  落盘监控：未启用（只能手动扫描，或运行 sentinel daemon）");
     }
