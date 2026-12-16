@@ -276,6 +276,42 @@ pub fn ack_command(
     Ok(())
 }
 
+/// 通过服务端 HTTPS/HTTP 接口可靠上报敏感事件或心跳。
+///
+/// 返回 `Ok(Some(url))` 表示服务端已确认持久化；返回 `Ok(None)` 表示当前未配置
+/// 服务端 HTTP 同步通道（调用方应走 Syslog UDP/TCP）；返回 `Err` 表示传输失败。
+pub fn report_events_http(
+    config: &Config,
+    batch: &crate::server::store::IncomingBatch,
+) -> Result<Option<String>> {
+    if !config.server.enabled {
+        return Ok(None);
+    }
+    let token = config.server.agent_token.trim();
+    if token.is_empty() {
+        return Ok(None);
+    }
+    let Some(base_url) = resolve_server_url(config) else {
+        return Ok(None);
+    };
+    let body = serde_json::to_vec(batch).context("序列化上报载荷失败")?;
+    let (status, _) = http_request(
+        "POST",
+        &base_url,
+        "/api/agent/events",
+        token,
+        Some(&body),
+        config.server.insecure_tls,
+    )?;
+    if status == 401 {
+        bail!("HTTP 上报鉴权失败（401），请检查 [server] agent_token");
+    }
+    if !(200..300).contains(&status) {
+        bail!("HTTP 上报失败：HTTP {status}");
+    }
+    Ok(Some(base_url))
+}
+
 /// 远程控制指令执行后的进程控制信号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteControlSignal {

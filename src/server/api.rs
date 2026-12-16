@@ -172,6 +172,53 @@ pub fn handle_agent(request: &Request, state: &AppState) -> (u16, &'static str, 
                 Err(error) => fail(error),
             }
         }
+        // 客户端可靠上报敏感数据命中（HTTP 持久化确认后客户端才标记 sent，避免 UDP 丢包漏报）。
+        ("POST", "/api/agent/events") => {
+            if !authorize_agent(&state.auth, request) {
+                return error_response(401, "Agent Token 无效");
+            }
+            let batch: crate::server::store::IncomingBatch =
+                match serde_json::from_slice(&request.body) {
+                    Ok(b) => b,
+                    Err(error) => return error_response(400, format!("JSON 格式错误: {error}")),
+                };
+            if batch.findings.is_empty() {
+                if let Err(error) = state.store.touch_agent(
+                    &batch.agent_id,
+                    &batch.hostname,
+                    &batch.username,
+                    &batch.platform,
+                    &batch.version,
+                    &request.remote,
+                ) {
+                    return fail(error);
+                }
+                state
+                    .ingest_stats
+                    .heartbeats
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return ok(json!({ "ok": true, "inserted": 0 }));
+            }
+            match state.store.ingest(&batch, &request.remote) {
+                Ok(inserted) => {
+                    state
+                        .ingest_stats
+                        .accepted
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state
+                        .ingest_stats
+                        .events
+                        .fetch_add(inserted as u64, std::sync::atomic::Ordering::Relaxed);
+                    if inserted > 0 {
+                        if let Some(dispatcher) = &state.webhook {
+                            dispatcher.notify_batch(&batch);
+                        }
+                    }
+                    ok(json!({ "ok": true, "inserted": inserted }))
+                }
+                Err(error) => fail(error),
+            }
+        }
         // 客户端拉取在服务端已登记的状态（供还原系统重启后防重传）。
         ("GET", "/api/agent/state") => {
             if !authorize_agent(&state.auth, request) {

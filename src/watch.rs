@@ -235,7 +235,24 @@ fn run_loop(
     } else {
         Arc::clone(&base_config)
     };
-    let mut notifier = notifier;
+    let mut notifier = Arc::new(notifier);
+
+    let (inc_tx, inc_rx) =
+        std::sync::mpsc::sync_channel::<(Arc<Scanner>, Arc<Notifier>, Vec<PathBuf>)>(64);
+    let _inc_worker = std::thread::Builder::new()
+        .name("sentinel-inc-scan".to_string())
+        .spawn(move || {
+            while let Ok((sc, nf, due)) = inc_rx.recv() {
+                let summary = sc.scan_paths(&due, true);
+                if summary.new_findings > 0 {
+                    log_summary(&summary, "增量扫描");
+                }
+                nf.notify_scan(&summary);
+                sc.flush_syslog();
+                // "编辑并保存"通常不会产生新的敏感值，但仍值得提醒一次。
+                nf.notify_rescan(&due, &summary);
+            }
+        });
 
     let mut scan_roots = active_config.effective_roots();
     let mut watch_roots = canonical_watch_roots(&active_config);
@@ -290,6 +307,7 @@ fn run_loop(
     let mut pending_startup_scan = want_startup_scan
         && base_config.server.enabled
         && !(policy_synced_from_server && state_synced_from_server);
+    let mut startup_scan_deferred = false;
     if want_startup_scan && !pending_startup_scan {
         if scanner.rules_changed() {
             tracing::info!("检测规则已变化，强制执行一次全量对账");
@@ -364,6 +382,7 @@ fn run_loop(
                 }
             } else if startup_at.elapsed() >= STARTUP_MAX_WAIT {
                 pending_startup_scan = false;
+                startup_scan_deferred = true;
                 last_full_scan = Instant::now();
                 tracing::warn!("超过 5 分钟未连接到服务端，跳过本次启动扫描");
             }
@@ -455,7 +474,7 @@ fn run_loop(
                             debounce =
                                 Duration::from_millis(active_config.watch.debounce_ms.max(200));
                             max_pending = active_config.watch.max_pending.max(100);
-                            notifier = Notifier::new(&active_config.notify);
+                            notifier = Arc::new(Notifier::new(&active_config.notify));
                             let next_watch_roots = canonical_watch_roots(&active_config);
                             sync_watcher(
                                 active_config.watch.enabled,
@@ -549,6 +568,7 @@ fn run_loop(
                             current_bundle = Some(bundle);
                             if state_synced_from_server {
                                 pending_startup_scan = false;
+                                startup_scan_deferred = false;
                             }
                             if !scan_roots.is_empty() {
                                 spawn_background_scan(
@@ -567,6 +587,17 @@ fn run_loop(
                 }
                 Ok(Some(_)) => {
                     policy_synced_from_server = true;
+                    if startup_scan_deferred && state_synced_from_server && !scan_roots.is_empty() {
+                        startup_scan_deferred = false;
+                        tracing::info!("网络已恢复并同步服务端配置，补执行对账扫描");
+                        spawn_background_scan(
+                            Arc::clone(&scanner),
+                            scan_roots.clone(),
+                            "恢复联网对账扫描",
+                            Arc::clone(&full_scan_running),
+                        );
+                        last_full_scan = Instant::now();
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -619,15 +650,13 @@ fn run_loop(
             }
             due.sort();
             due.dedup();
-            tracing::debug!(count = due.len(), "扫描落盘变更");
-            let summary = scanner.scan_paths(&due, true);
-            if summary.new_findings > 0 {
-                log_summary(&summary, "增量扫描");
+            tracing::debug!(count = due.len(), "投递增量扫描任务");
+            if inc_tx
+                .try_send((Arc::clone(&scanner), Arc::clone(&notifier), due))
+                .is_err()
+            {
+                tracing::debug!("增量扫描队列已满，部分落盘事件将由定时全量对账补齐");
             }
-            notifier.notify_scan(&summary);
-            scanner.flush_syslog();
-            // "编辑并保存"通常不会产生新的敏感值，但仍值得提醒一次。
-            notifier.notify_rescan(&due, &summary);
         }
     }
 

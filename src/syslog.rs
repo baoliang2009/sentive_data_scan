@@ -740,7 +740,35 @@ impl Forwarder {
         identity: Identity,
         store: Option<Arc<crate::store::Store>>,
     ) -> Option<Arc<Self>> {
-        let sender = SyslogSender::from_config_with_identity(config, identity)?;
+        Self::spawn_inner(config, None, identity, store)
+    }
+
+    pub fn spawn_with_config(
+        config: &crate::config::Config,
+        identity: Identity,
+        store: Option<Arc<crate::store::Store>>,
+    ) -> Option<Arc<Self>> {
+        Self::spawn_inner(&config.syslog, Some(config.clone()), identity, store)
+    }
+
+    fn spawn_inner(
+        config: &SyslogConfig,
+        full_config: Option<crate::config::Config>,
+        identity: Identity,
+        store: Option<Arc<crate::store::Store>>,
+    ) -> Option<Arc<Self>> {
+        if !config.enabled {
+            return None;
+        }
+        let sender = SyslogSender::from_config_with_identity(config, identity.clone());
+        let has_http = full_config.as_ref().is_some_and(|cfg| {
+            cfg.server.enabled
+                && !cfg.server.agent_token.trim().is_empty()
+                && (!cfg.server.url.trim().is_empty() || cfg.syslog.uses_mdns())
+        });
+        if sender.is_none() && !has_http {
+            return None;
+        }
         let min_severity = config.min_severity;
         let mdns = config.uses_mdns();
         let server = config.endpoint().unwrap_or_default();
@@ -757,7 +785,9 @@ impl Forwarder {
         std::thread::Builder::new()
             .name("sentinel-syslog".into())
             .spawn(move || {
-                if mdns {
+                if has_http {
+                    tracing::info!("可靠 HTTP 上报通道已就绪（收到服务端入库确认后才标记已上报）");
+                } else if mdns {
                     tracing::info!(
                         service = %service,
                         fallback = %server,
@@ -774,7 +804,20 @@ impl Forwarder {
                         // 心跳失败不计数为「丢弃」：它只是在线状态，
                         // 下一轮会重试，不该污染告警外发的统计。
                         Job::Heartbeat => {
-                            sender.send_heartbeat();
+                            if let Some(cfg) = &full_config {
+                                let hb = build_incoming_batch(cfg, &identity, None, &[]);
+                                match crate::sync::report_events_http(cfg, &hb) {
+                                    Ok(Some(_)) => continue,
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        tracing::debug!(error = %error, "HTTP 心跳上报失败");
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(sender) = &sender {
+                                sender.send_heartbeat();
+                            }
                         }
                         Job::Batch { path, findings } => {
                             let qualifying: Vec<Finding> = findings
@@ -785,6 +828,49 @@ impl Forwarder {
                             if qualifying.is_empty() {
                                 continue;
                             }
+                            if let Some(cfg) = &full_config {
+                                let batch =
+                                    build_incoming_batch(cfg, &identity, Some(&path), &qualifying);
+                                match crate::sync::report_events_http(cfg, &batch) {
+                                    Ok(Some(target)) => {
+                                        let count = qualifying.len();
+                                        if let Some(store) = &store {
+                                            for finding in &qualifying {
+                                                let _ = store.mark_reported(
+                                                    &path,
+                                                    &finding.rule_id,
+                                                    &finding.match_hash,
+                                                    &target,
+                                                );
+                                            }
+                                        }
+                                        if let Some(forwarder) = counters.upgrade() {
+                                            forwarder
+                                                .sent
+                                                .fetch_add(count as u64, Ordering::Relaxed);
+                                        }
+                                        continue;
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            path = %path.display(),
+                                            error = %error,
+                                            "HTTP 可靠上报失败，将保留未上报状态等待下次补传"
+                                        );
+                                        if let Some(forwarder) = counters.upgrade() {
+                                            forwarder.failed.fetch_add(
+                                                qualifying.len() as u64,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            let Some(sender) = &sender else {
+                                continue;
+                            };
                             let (sent, failed, tracked) =
                                 sender.send_findings_tracked(&path, &qualifying);
                             if let (Some(store), Some((target, acked))) = (&store, tracked) {
@@ -865,6 +951,71 @@ impl Forwarder {
             self.failed.load(Ordering::Relaxed),
             self.dropped.load(Ordering::Relaxed),
         )
+    }
+}
+
+fn build_incoming_batch(
+    config: &crate::config::Config,
+    identity: &Identity,
+    path: Option<&Path>,
+    findings: &[Finding],
+) -> crate::server::store::IncomingBatch {
+    let hostname = if config.syslog.hostname.trim().is_empty() {
+        identity.hostname.clone()
+    } else {
+        config.syslog.hostname.trim().to_string()
+    };
+    let now_str = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let file_name = path
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let path_str = path
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let items = findings
+        .iter()
+        .map(|finding| {
+            let matched = if config.syslog.send_raw {
+                finding
+                    .raw
+                    .clone()
+                    .unwrap_or_else(|| finding.masked.clone())
+            } else {
+                finding.masked.clone()
+            };
+            let snippet = if config.syslog.include_snippet {
+                finding.snippet.clone()
+            } else {
+                String::new()
+            };
+            crate::server::store::IncomingFinding {
+                rule_id: finding.rule_id.clone(),
+                rule_name: finding.rule_name.clone(),
+                category: finding.category.clone(),
+                severity: finding.severity.as_str().to_string(),
+                masked: finding.masked.clone(),
+                matched,
+                file_name: file_name.clone(),
+                path: path_str.clone(),
+                line: finding.line as i64,
+                column: finding.column as i64,
+                snippet,
+                match_hash: finding.match_hash.clone(),
+                time: now_str.clone(),
+            }
+        })
+        .collect();
+
+    crate::server::store::IncomingBatch {
+        agent_id: identity.agent_id.clone(),
+        hostname,
+        username: identity.username.clone(),
+        platform: identity.platform.clone(),
+        version: identity.version.clone(),
+        rule_revision: 0,
+        findings: items,
     }
 }
 

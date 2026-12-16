@@ -368,7 +368,7 @@ pub struct Agent {
 }
 
 /// 客户端上报的告警载荷（syslog MSG 的 JSON，或 HTTP 批量上报）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IncomingFinding {
     #[serde(default)]
     pub rule_id: String,
@@ -399,7 +399,7 @@ pub struct IncomingFinding {
 }
 
 /// 客户端上报的批次。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IncomingBatch {
     #[serde(default)]
     pub agent_id: String,

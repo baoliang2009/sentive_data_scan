@@ -1007,3 +1007,70 @@ fn tc_cs_12_2000_clients_concurrent_syslog_ingest_and_http_poll() -> Result<()> 
     assert_eq!(server.store.agents()?.len(), workers * per_worker);
     Ok(())
 }
+
+#[test]
+fn tc_cs_13_http_reliable_reporting_avoids_loss_on_server_outage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let srv_dir = dir.path().join("srv");
+    let cli_dir = dir.path().join("cli");
+    let scan_dir = dir.path().join("scan");
+    std::fs::create_dir_all(&srv_dir)?;
+    std::fs::create_dir_all(&cli_dir)?;
+    std::fs::create_dir_all(&scan_dir)?;
+
+    let server = InteractionServer::start(&srv_dir, "tok-rel-13", false, false)?;
+    let cfg = Arc::new(client_cfg(
+        &cli_dir,
+        &server,
+        "tok-rel-13",
+        vec![scan_dir.clone()],
+        true,
+    ));
+    let store = Arc::new(Store::open(&cfg.database_path())?);
+
+    // 1. 服务端在线：扫描 ok.txt，走 HTTP 可靠上报并收到入库确认，本地 unreported 应为 0。
+    std::fs::write(scan_dir.join("ok.txt"), "身份证：11010519491231002X\n")?;
+    let rules = data_sentinel::rules::RuleSet::build(&cfg.rules)?;
+    let scanner = Scanner::new(Arc::clone(&cfg), Arc::clone(&store), rules)?;
+    assert_eq!(
+        scanner
+            .scan_roots(std::slice::from_ref(&scan_dir), false)
+            .findings,
+        1
+    );
+    scanner.flush_syslog();
+    assert_eq!(store.unreported_findings(10)?.len(), 0);
+    assert_eq!(server.store.events(&EventFilter::default())?.1, 1);
+
+    // 2. 模拟网络中断（不可达端口）：扫描 outage.txt，HTTP 上报失败后绝不能误标 sent。
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let dead_addr = dead_listener.local_addr()?;
+    drop(dead_listener);
+    let mut offline_cfg = (*cfg).clone();
+    offline_cfg.server.url = format!("http://{dead_addr}");
+    offline_cfg.syslog.server.clear();
+    let offline_rules = data_sentinel::rules::RuleSet::build(&offline_cfg.rules)?;
+    let offline_scanner = Scanner::new(Arc::new(offline_cfg), Arc::clone(&store), offline_rules)?;
+    std::fs::write(scan_dir.join("outage.txt"), "手机号：13812345678\n")?;
+    assert_eq!(
+        offline_scanner
+            .scan_roots(std::slice::from_ref(&scan_dir), false)
+            .findings,
+        1
+    );
+    offline_scanner.flush_syslog();
+    assert_eq!(
+        store.unreported_findings(10)?.len(),
+        1,
+        "网络失败时绝不能误标记为已上报"
+    );
+
+    // 3. 网络恢复后重连服务端补传：应成功落库且清零 unreported。
+    let recovered_rules = data_sentinel::rules::RuleSet::build(&cfg.rules)?;
+    let recovered_scanner = Scanner::new(Arc::clone(&cfg), Arc::clone(&store), recovered_rules)?;
+    assert_eq!(recovered_scanner.replay_unreported(), 1);
+    recovered_scanner.flush_syslog();
+    assert_eq!(store.unreported_findings(10)?.len(), 0);
+    assert_eq!(server.store.events(&EventFilter::default())?.1, 2);
+    Ok(())
+}

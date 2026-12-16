@@ -148,8 +148,8 @@ impl Scanner {
                 crate::identity::Identity::ephemeral(&config)
             }
         };
-        let forwarder = match crate::syslog::Forwarder::spawn_with_store(
-            &config.syslog,
+        let forwarder = match crate::syslog::Forwarder::spawn_with_config(
+            &config,
             identity.clone(),
             Some(Arc::clone(&store)),
         ) {
@@ -502,6 +502,10 @@ impl Scanner {
         } else {
             None
         };
+        if heavyweight {
+            // 扫描大文件或复杂文档时主动让出一次时间片，降低对低配主机交互卡顿的影响。
+            std::thread::yield_now();
+        }
 
         match self.detector.extract_file(path) {
             Ok(ExtractOutcome::Skip(reason)) => {
@@ -875,7 +879,7 @@ impl PathFilter {
             return false;
         }
         if let Some(include_ext) = &self.include_ext {
-            if !extension.is_empty() && !include_ext.contains(&extension) {
+            if !include_ext.contains(&extension) {
                 return false;
             }
         }
@@ -1005,6 +1009,7 @@ mod tests {
 
         std::fs::write(root.join("keep.md"), secret)?;
         std::fs::write(root.join("skip.txt"), secret)?;
+        std::fs::write(root.join("skip_no_ext"), secret)?;
         std::fs::write(root.join("skip.docx"), b"PK\x03\x04dummy")?;
 
         let store2 = Arc::new(Store::open(&cfg2.database_path())?);
