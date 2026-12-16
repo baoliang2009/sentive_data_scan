@@ -204,26 +204,25 @@ impl Default for ServerSyncConfig {
 }
 
 /// 服务端统一下发给客户端的扫描与白名单策略。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// 所有字段都允许「不下发」：`Option` 为 `None` 表示沿用终端本地配置，
+/// 空 `Vec` 表示不下发该项。不要给字段塞默认值——那会变成「没配也算下发」。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentPolicy {
     pub scan_roots: Vec<String>,
-    pub full_scan_interval_hours: u64,
-    pub scan_on_startup: bool,
+    /// `None` = 服务端未下发该项，保持终端本地配置。
+    ///
+    /// 早先这里是 `u64` + `#[serde(default)]`，于是服务端从未发布过策略时，
+    /// 客户端会拿到 `AgentPolicy::default()` 的 24 小时，把本地显式配置的
+    /// `full_scan_interval_hours = 0`（关闭定时扫描）覆盖掉。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_scan_interval_hours: Option<u64>,
+    /// `None` = 不下发，沿用终端本地配置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_on_startup: Option<bool>,
     pub allow_globs: Vec<String>,
     pub allow_values: Vec<String>,
-}
-
-impl Default for AgentPolicy {
-    fn default() -> Self {
-        Self {
-            scan_roots: Vec::new(),
-            full_scan_interval_hours: 24,
-            scan_on_startup: true,
-            allow_globs: Vec::new(),
-            allow_values: Vec::new(),
-        }
-    }
 }
 
 /// 服务端接收配置（用于 `sentinel syslog-server`）。
@@ -323,7 +322,10 @@ impl Default for SyslogConfig {
             include_snippet: true,
             send_raw: false,
             timeout_ms: 2000,
-            discovery: "mdns".to_string(),
+            // 缺省用静态地址：`mdns` 每次首次发送都要先花约 4 秒做组播发现，
+            // 未显式配置时既拖慢上报，也会在禁组播的企业网里静默超时。
+            // 用户配置文件（default.toml）里仍显式写着 `mdns`，行为不变。
+            discovery: "static".to_string(),
             mdns_service: DEFAULT_MDNS_SERVICE.to_string(),
             mdns_timeout_ms: 4000,
         }
@@ -550,8 +552,13 @@ impl Config {
             }
             next.scan.roots = merged;
         }
-        next.scan.full_scan_interval_hours = policy.full_scan_interval_hours;
-        next.scan.scan_on_startup = policy.scan_on_startup;
+        // 只有服务端显式下发的项才覆盖本地值，避免「没配也算下发」。
+        if let Some(hours) = policy.full_scan_interval_hours {
+            next.scan.full_scan_interval_hours = hours;
+        }
+        if let Some(scan_on_startup) = policy.scan_on_startup {
+            next.scan.scan_on_startup = scan_on_startup;
+        }
 
         for glob in &policy.allow_globs {
             let trimmed = glob.trim();
@@ -922,14 +929,34 @@ mod tests {
         assert_eq!(expand_path(Path::new("~/abc")), home.join("abc"));
     }
 
+    /// 回归：服务端「没下发」不等于「下发默认值」。
+    /// 早先 `AgentPolicy` 用非 Option 字段 + serde default，导致从未发布过
+    /// 策略的服务端会把终端的 `full_scan_interval_hours = 0` 覆盖成 24。
+    #[test]
+    fn policy_none_does_not_override_local_config() {
+        let mut cfg = Config::default();
+        cfg.scan.full_scan_interval_hours = 0;
+        cfg.scan.scan_on_startup = false;
+
+        let merged = cfg.apply_agent_policy(&AgentPolicy::default());
+        assert_eq!(
+            merged.scan.full_scan_interval_hours, 0,
+            "服务端未下发时不应覆盖终端的定时扫描配置"
+        );
+        assert!(
+            !merged.scan.scan_on_startup,
+            "服务端未下发时不应覆盖终端的启动扫描配置"
+        );
+    }
+
     #[test]
     fn default_roots_empty_and_policy_applies() {
         let cfg = Config::default();
         assert!(cfg.effective_roots().is_empty());
         let policy = AgentPolicy {
             scan_roots: vec!["~/Desktop".to_string()],
-            full_scan_interval_hours: 12,
-            scan_on_startup: false,
+            full_scan_interval_hours: Some(12),
+            scan_on_startup: Some(false),
             allow_globs: vec!["**/ignore/**".to_string()],
             allow_values: vec!["13800138000".to_string()],
         };

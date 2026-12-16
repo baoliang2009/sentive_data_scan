@@ -168,10 +168,44 @@ pub fn category_label(category: &str) -> &'static str {
     }
 }
 
+/// 单个文件内**每条规则**保留的命中数上限。
+///
+/// 早先的做法是「整个文件只留 1 条最高危命中」，代价是台账与报表永远
+/// 看不到该文件的其他敏感类型。改成按规则分别保留后，需要防止一个
+/// SQL dump 里几千个手机号把台账撑爆，因此每规则设一个上限。
+pub const MAX_FINDINGS_PER_RULE: usize = 20;
+
+/// 单个文件保留的命中总数上限；超出时优先保留更严重的。
+pub const MAX_FINDINGS_PER_FILE: usize = 200;
+
+/// 对单个文件的命中做「按规则限流」，保留多规则、多值的完整信息。
+///
+/// 与 [`collapse_file_findings`] 的区别：后者只留 1 条，仅适合做通知文案；
+/// 入库与上报必须走这里，否则同一文件的多种敏感数据会被永久丢弃。
+pub fn limit_findings_per_file(findings: Vec<Finding>) -> Vec<Finding> {
+    let mut per_rule: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut kept: Vec<Finding> = Vec::with_capacity(findings.len().min(MAX_FINDINGS_PER_FILE));
+    for finding in findings {
+        let count = per_rule.entry(finding.rule_id.clone()).or_insert(0);
+        if *count >= MAX_FINDINGS_PER_RULE {
+            continue;
+        }
+        *count += 1;
+        kept.push(finding);
+    }
+    if kept.len() > MAX_FINDINGS_PER_FILE {
+        // 超量时优先保住高危项，再按位置恢复行序，便于人工核对。
+        kept.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.start.cmp(&b.start)));
+        kept.truncate(MAX_FINDINGS_PER_FILE);
+        kept.sort_by_key(|finding| (finding.line, finding.column));
+    }
+    kept
+}
+
 /// 将单个文件的多条敏感数据命中收敛为 1 条代表性记录。
 ///
-/// 优先选择风险等级最高（`Critical > High > Medium > Low > Info`）的命中；
-/// 同等级下取行号/列号最靠前的一条。若总命中数大于 1，则在 `snippet` 末尾标注总命中数。
+/// 仅用于**通知文案**（桌面弹窗说清"哪个文件最严重"），不要用于入库或上报，
+/// 否则同一文件的其他敏感类型会被永久丢弃。
 pub fn collapse_file_findings(findings: &[Finding]) -> Option<Finding> {
     let mut best = findings.first()?;
     for item in &findings[1..] {
@@ -214,6 +248,29 @@ mod tests {
             start: 0,
             end: 1,
         }
+    }
+
+    /// 回归：入库/上报必须保留同一文件的多条规则命中，
+    /// 只在「每规则」维度做限流。
+    #[test]
+    fn limit_keeps_multiple_rules_and_caps_per_rule() {
+        let hits = vec![
+            sample("cn_id_card", Severity::High, 1, 1),
+            sample("cn_mobile", Severity::Medium, 2, 1),
+            sample("private_key", Severity::Critical, 3, 1),
+        ];
+        let kept = limit_findings_per_file(hits);
+        assert_eq!(kept.len(), 3, "不同规则都应保留");
+        assert!(kept.iter().any(|f| f.rule_id == "private_key"));
+
+        let many: Vec<Finding> = (0..30)
+            .map(|line| sample("cn_mobile", Severity::Medium, line + 1, 1))
+            .collect();
+        assert_eq!(
+            limit_findings_per_file(many).len(),
+            MAX_FINDINGS_PER_RULE,
+            "同一规则超出上限时应截断，避免一个文件刷出上万条"
+        );
     }
 
     #[test]

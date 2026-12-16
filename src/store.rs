@@ -266,8 +266,6 @@ impl Store {
         content_hash: &str,
         findings: &[Finding],
     ) -> Result<SaveOutcome> {
-        let collapsed = crate::model::collapse_file_findings(findings);
-        let findings: &[Finding] = collapsed.as_slice();
         let key = path_to_key(path);
         let now = now_ts();
         let mut conn = self.conn()?;
@@ -723,6 +721,37 @@ impl Store {
         Ok(())
     }
 
+    /// 批量写入从服务端同步回来的已上报状态（用于还原型操作系统重启后防重传）。
+    pub fn mark_reported_batch(
+        &self,
+        items: &[(String, String, String)],
+        target: &str,
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ts();
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO reported_events(
+                    dedupe_key, path, rule_id, match_hash, target, status, reported_at
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, 'sent', ?6)",
+            )?;
+            for (raw_path, rule_id, match_hash) in items {
+                let key = path_to_key(Path::new(raw_path));
+                let dedupe_key =
+                    crate::util::sha256_hex_str(&format!("{key}|{rule_id}|{match_hash}"));
+                inserted +=
+                    stmt.execute(params![dedupe_key, key, rule_id, match_hash, target, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
     /// 查询本地已发现但尚未成功上报给服务端的命中记录（用于启动/重连后自动补传）。
     pub fn unreported_findings(&self, limit: usize) -> Result<Vec<Finding>> {
         let conn = self.conn()?;
@@ -882,7 +911,8 @@ mod tests {
                 &[finding("password", "h1"), finding("token", "h2")],
             )
             .unwrap();
-        assert_eq!(second.new_findings, 0);
+        // 已确认过的 h1 不算新增；同一文件的另一条规则 h2 是首次出现，算 1 条新增。
+        assert_eq!(second.new_findings, 1, "同文件的新规则应计入新增");
         let third = store
             .save_file(
                 Path::new("b.txt"),
@@ -895,12 +925,28 @@ mod tests {
         assert_eq!(third.new_findings, 1);
 
         let stored = store.recent_findings(None, 10, true).unwrap();
-        assert_eq!(stored.len(), 2);
-        let acked = stored
+        // a.txt 现在保留两条不同规则的命中（password + token），b.txt 一条。
+        // 旧实现会把同文件收敛成 1 条，因而这里是 2。
+        assert_eq!(stored.len(), 3, "同一文件的多条规则都应入库");
+        assert_eq!(
+            stored
+                .iter()
+                .filter(|item| item.path.ends_with("a.txt"))
+                .count(),
+            2
+        );
+        let a_txt: Vec<_> = stored
             .iter()
-            .find(|item| item.path.ends_with("a.txt"))
-            .unwrap();
-        assert!(acked.acknowledged);
+            .filter(|item| item.path.ends_with("a.txt"))
+            .collect();
+        assert!(
+            a_txt.iter().any(|item| item.acknowledged),
+            "已确认的 h1 在重扫后应保留确认状态"
+        );
+        assert!(
+            a_txt.iter().any(|item| !item.acknowledged),
+            "同文件新出现的 h2 应为未确认"
+        );
         let fresh = stored
             .iter()
             .find(|item| item.path.ends_with("b.txt"))

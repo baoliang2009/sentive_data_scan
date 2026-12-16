@@ -29,7 +29,7 @@ impl Identity {
         let agent_id = match store.get_meta(AGENT_ID_KEY)? {
             Some(existing) if !existing.trim().is_empty() => existing.trim().to_string(),
             _ => {
-                let generated = generate_agent_id();
+                let generated = generate_agent_id(&config.database_path());
                 store.set_meta(AGENT_ID_KEY, &generated)?;
                 generated
             }
@@ -76,12 +76,18 @@ impl Identity {
     }
 }
 
-/// 生成 32 字节随机 ID（hex）。
+/// 生成 32 字节（64 位 hex）的终端 ID。
 ///
-/// 客户端不引入 `uuid` 依赖：这里只需要「不可预测且不重复」，用系统熵源
-/// （Unix 上 `/dev/urandom`）加时间与进程信息混合即可；生成一次后长期复用，
-/// 不参与任何安全判定。
-fn generate_agent_id() -> String {
+/// 优先基于操作系统持久机器标识（`machine-id` / `MachineGuid` / `IOPlatformUUID`）与
+/// 本地库路径派生，确保在系统盘自动还原清空本地库后同一终端仍保持相同 `agent_id`；
+/// 读取不到机器标识时回退到系统随机熵源。
+fn generate_agent_id(db_path: &std::path::Path) -> String {
+    if let Some(machine_id) = read_machine_id() {
+        let path_key = crate::util::path_to_key(db_path);
+        return crate::util::sha256_hex_str(&format!(
+            "datasentinel-agent-v1:{machine_id}|{path_key}"
+        ));
+    }
     let mut seed = Vec::new();
     if let Ok(bytes) = read_random(32) {
         seed.extend_from_slice(&bytes);
@@ -96,6 +102,77 @@ fn generate_agent_id() -> String {
     let local = 0u8;
     seed.extend_from_slice(&(&local as *const u8 as usize).to_be_bytes());
     crate::util::sha256_hex(&seed)
+}
+
+#[cfg(target_os = "linux")]
+fn read_machine_id() -> Option<String> {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_machine_id() -> Option<String> {
+    let output = std::process::Command::new("ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if line.contains("IOPlatformUUID") {
+            if let Some(val) = line.split('"').nth(3) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn read_machine_id() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let output = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Cryptography",
+            "/v",
+            "MachineGuid",
+        ])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if line.contains("MachineGuid") {
+            if let Some(val) = line.split_whitespace().last() {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn read_machine_id() -> Option<String> {
+    None
 }
 
 fn read_random(len: usize) -> std::io::Result<Vec<u8>> {

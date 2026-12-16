@@ -212,30 +212,24 @@ fn route(request: &Request, state: &AppState) -> RouteOutcome {
         ),
         ("GET", "/static/img/login-bg.webp") => (200, "image/webp", LOGIN_BG.to_vec()),
         ("GET", "/static/img/logo.svg") => (200, "image/svg+xml", LOGIN_LOGO.as_bytes().to_vec()),
-        ("GET", "/static/img/product.svg") => (
-            200,
-            "image/svg+xml",
-            LOGIN_PRODUCT.as_bytes().to_vec(),
-        ),
+        ("GET", "/static/img/product.svg") => {
+            (200, "image/svg+xml", LOGIN_PRODUCT.as_bytes().to_vec())
+        }
         ("GET", "/static/img/vdc/vdc.svg") => {
             (200, "image/svg+xml", VDC_HOME_VDC.as_bytes().to_vec())
         }
         ("GET", "/static/img/vdc/warn.svg") => {
             (200, "image/svg+xml", VDC_HOME_WARN.as_bytes().to_vec())
         }
-        ("GET", "/static/img/vdc/license.svg") => (
-            200,
-            "image/svg+xml",
-            VDC_HOME_LICENSE.as_bytes().to_vec(),
-        ),
+        ("GET", "/static/img/vdc/license.svg") => {
+            (200, "image/svg+xml", VDC_HOME_LICENSE.as_bytes().to_vec())
+        }
         ("GET", "/static/img/vdc/net.svg") => {
             (200, "image/svg+xml", VDC_HOME_NET.as_bytes().to_vec())
         }
-        ("GET", "/static/img/vdc/locked.svg") => (
-            200,
-            "image/svg+xml",
-            VDC_HOME_LOCKED.as_bytes().to_vec(),
-        ),
+        ("GET", "/static/img/vdc/locked.svg") => {
+            (200, "image/svg+xml", VDC_HOME_LOCKED.as_bytes().to_vec())
+        }
         ("GET", "/favicon.ico") => (204, "image/x-icon", Vec::new()),
         ("GET", "/api/health") => api::ok(serde_json::json!({
             "ok": true,

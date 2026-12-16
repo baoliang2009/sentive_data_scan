@@ -174,6 +174,7 @@ mod tests {
             received_at: 1700000000,
             file_deleted: false,
             file_encrypted: false,
+            occurrence_count: 1,
         }
     }
 

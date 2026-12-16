@@ -425,9 +425,9 @@ impl Scanner {
                     "开始检测文件内容"
                 );
                 let raw_findings = self.detector.detect(&content.text, path);
-                let findings: Vec<Finding> = crate::model::collapse_file_findings(&raw_findings)
-                    .into_iter()
-                    .collect();
+                // 入库与上报保留全部命中（每条规则、每个值都要能查得到），
+                // 只按「每规则/每文件」限流防爆；通知文案另行收敛。
+                let findings: Vec<Finding> = crate::model::limit_findings_per_file(raw_findings);
                 let db_findings: std::borrow::Cow<'_, [Finding]> =
                     if !self.config.storage.store_raw_match
                         && findings.iter().any(|f| f.raw.is_some())

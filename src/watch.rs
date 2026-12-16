@@ -175,15 +175,28 @@ fn run_loop(
 
     let mut active_config = if let Some(bundle) = &current_bundle {
         let merged = Arc::new(crate::sync::apply_bundle(&base_config, bundle));
-        if let Ok(rules) = crate::rules::RuleSet::build(&merged.rules) {
-            if let Ok(next_scanner) = Scanner::new(Arc::clone(&merged), Arc::clone(&store), rules) {
+        // 缓存里的策略可能来自更新版本的服务端（例如客户端不认识某个校验器）。
+        // 编译不通过时必须退回本地配置，并且**不能**上报「已应用该版本」，
+        // 否则服务端的同步状态会谎报为最新。
+        match crate::rules::RuleSet::build(&merged.rules)
+            .and_then(|rules| Scanner::new(Arc::clone(&merged), Arc::clone(&store), rules))
+        {
+            Ok(next_scanner) => {
                 scanner = Arc::new(next_scanner);
+                if let Ok(identity) = crate::identity::Identity::load_or_create(&store, &merged) {
+                    let _ = crate::sync::report_revision(&base_config, &identity, bundle.revision);
+                }
+                merged
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    revision = bundle.revision,
+                    "缓存的策略无法应用，沿用本地配置（不上报该版本）"
+                );
+                Arc::clone(&base_config)
             }
         }
-        if let Ok(identity) = crate::identity::Identity::load_or_create(&store, &merged) {
-            let _ = crate::sync::report_revision(&base_config, &identity, bundle.revision);
-        }
-        merged
     } else {
         Arc::clone(&base_config)
     };
@@ -203,6 +216,33 @@ fn run_loop(
     } else {
         (None, None)
     };
+
+    // 在启动扫描前先从服务端同步已上报状态：防止可自动还原的操作系统每次重启清空本地库后重复上传敏感文件。
+    let mut state_synced_from_server =
+        match crate::identity::Identity::load_or_create(&store, &active_config) {
+            Ok(identity) => {
+                match crate::sync::sync_state_from_server(&base_config, &store, &identity) {
+                    Ok(Some(n)) => {
+                        if n > 0 {
+                            tracing::info!(
+                                count = n,
+                                "已从服务端同步历史已上报状态，避免系统还原后重复上传"
+                            );
+                        }
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "启动同步服务端状态失败，将在后续同步周期重试"
+                        );
+                        false
+                    }
+                }
+            }
+            Err(_) => false,
+        };
 
     let full_scan_running = Arc::new(AtomicBool::new(false));
     if (active_config.scan.scan_on_startup || scanner.rules_changed()) && !scan_roots.is_empty() {
@@ -359,6 +399,17 @@ fn run_loop(
         // 定期向服务端拉取统一策略（扫描路径、定时周期、白名单与规则），变化时热更新。
         if last_sync.elapsed() >= sync_interval {
             last_sync = Instant::now();
+            if !state_synced_from_server {
+                if let Ok(identity) =
+                    crate::identity::Identity::load_or_create(&store, &active_config)
+                {
+                    if let Ok(Some(_)) =
+                        crate::sync::sync_state_from_server(&base_config, &store, &identity)
+                    {
+                        state_synced_from_server = true;
+                    }
+                }
+            }
             match crate::sync::fetch_policy(&base_config) {
                 Ok(Some(bundle)) if current_bundle.as_ref() != Some(&bundle) => {
                     tracing::info!(revision = bundle.revision, "收到服务端新策略，正在热更新");

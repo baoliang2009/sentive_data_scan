@@ -52,19 +52,27 @@ fn end_to_end_scan_dedupe_and_report() -> anyhow::Result<()> {
     let first = scanner.scan_roots(std::slice::from_ref(&docs), false);
     assert_eq!(first.files_scanned, 2);
     assert_eq!(first.new_findings, first.findings);
-    assert_eq!(
-        first.findings, 1,
-        "one file should produce one finding record"
+    assert!(
+        first.findings >= 2,
+        "同一文件的多种敏感类型应各自入库，不再收敛成一条：{}",
+        first.findings
     );
 
     let findings = store.recent_findings(None, 100, true)?;
-    assert_eq!(findings.len(), 1);
-    // `private_key` is Critical, so it wins as the representative finding for `secret.txt`.
-    assert_eq!(findings[0].rule_id, "private_key");
+    assert!(findings.len() >= 2, "一个文件命中多条规则时应保留多条记录");
     assert!(
-        findings[0].snippet.contains("（该文件共 "),
-        "representative snippet should summarize total hit count: {}",
-        findings[0].snippet
+        findings.iter().any(|item| item.rule_id == "private_key"),
+        "私钥属于 Critical，必须保留"
+    );
+    assert!(
+        findings.iter().any(|item| item.rule_id == "cn_id_card"),
+        "身份证命中不能因为同文件有更高级别而被丢弃"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|item| item.snippet.contains("（该文件共 ")),
+        "入库记录不应再带「该文件共 N 处命中」的收敛后缀"
     );
 
     // Direct detector.detect (used by rule testing) still returns all rule hits and span dedupe.

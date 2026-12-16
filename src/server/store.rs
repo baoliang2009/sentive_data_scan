@@ -14,26 +14,22 @@ use serde::{Deserialize, Serialize};
 use crate::config::ensure_private_dir;
 use crate::model::{category_label, Severity};
 
-const SCHEMA: &str = r#"
--- 一台被监控终端（客户端）。
-CREATE TABLE IF NOT EXISTS agents (
-    id            TEXT PRIMARY KEY,          -- 客户端上报的 agent_id（uuid）
-    hostname      TEXT NOT NULL,
-    username      TEXT NOT NULL DEFAULT '',  -- 终端使用者，可空
-    platform      TEXT NOT NULL DEFAULT '',
-    version       TEXT NOT NULL DEFAULT '',
-    first_seen    INTEGER NOT NULL,
-    last_seen     INTEGER NOT NULL,
-    rule_revision INTEGER NOT NULL DEFAULT 0, -- 客户端当前应用的规则版本
-    remote_addr   TEXT NOT NULL DEFAULT ''
-);
+/// 下发指令的默认有效期：7 天。
+///
+/// 离线终端不该在几个月后突然上线执行一条「删除敏感文件」的旧指令；
+/// 过期后由保留期清理统一删除。
+const COMMAND_TTL_SECS: i64 = 7 * 86_400;
 
-CREATE INDEX IF NOT EXISTS idx_agents_host ON agents(hostname);
-CREATE INDEX IF NOT EXISTS idx_agents_user ON agents(username);
-CREATE INDEX IF NOT EXISTS idx_agents_last_seen ON agents(last_seen DESC);
+/// 认领后多久允许重新下发（客户端崩溃或回执丢失时的兜底重试）。
+const CLAIM_RETRY_SECS: i64 = 120;
 
--- 一条告警（来自某个 agent 的一次命中）。
-CREATE TABLE IF NOT EXISTS events (
+/// `events` 表的列定义。
+///
+/// 抽成常量是因为**建表与迁移重建共用一份**：早先的 `UNIQUE(agent_id,
+/// rule_id, match_hash, received_at)` 把「秒级接收时间」当成去重维度，
+/// 导致同一处命中换个秒就重复入库、同秒内又互相顶掉。SQLite 无法直接
+/// 删除约束，只能重建表，两处定义一旦漂移就会迁移出错。
+const EVENTS_COLUMNS: &str = r#"
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id      TEXT NOT NULL,
     hostname      TEXT NOT NULL,
@@ -54,9 +50,24 @@ CREATE TABLE IF NOT EXISTS events (
     received_at   INTEGER NOT NULL,
     file_deleted  INTEGER NOT NULL DEFAULT 0,
     file_encrypted INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(agent_id, rule_id, match_hash, received_at)
-);
+    -- 同一 (agent, path, rule, match_hash) 重复出现的次数。重复上报只累加，
+    -- 不再新增事件行，也不像老逻辑那样把后来的更高危命中丢掉。
+    occurrence_count INTEGER NOT NULL DEFAULT 1
+"#;
 
+/// 迁移/建表共用的列清单（显式列名：老库补列后物理顺序不可信）。
+const EVENTS_COLUMN_LIST: &str = "id, agent_id, hostname, username, rule_id, rule_name, category, \
+     severity, masked, matched, file_name, path, line, column_no, snippet, match_hash, \
+     event_time, received_at, file_deleted, file_encrypted, occurrence_count";
+
+fn events_table_sql(name: &str) -> String {
+    format!("CREATE TABLE IF NOT EXISTS {name} ({EVENTS_COLUMNS}\n);")
+}
+
+/// `events` 上的索引。
+///
+/// 重建表会连同索引一起 drop，因此迁移后需要重新执行这一段（幂等）。
+const EVENTS_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_events_received ON events(received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_events_agent ON events(agent_id);
 CREATE INDEX IF NOT EXISTS idx_events_host ON events(hostname);
@@ -64,6 +75,31 @@ CREATE INDEX IF NOT EXISTS idx_events_user ON events(username);
 CREATE INDEX IF NOT EXISTS idx_events_rule ON events(rule_id);
 CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
 CREATE INDEX IF NOT EXISTS idx_events_severity ON events(severity);
+-- 上报去重走这条索引：同一终端同一文件的同一处命中只累加次数。
+CREATE INDEX IF NOT EXISTS idx_events_dedupe ON events(agent_id, path, rule_id, match_hash);
+-- 数据库层兜底：未删除的同一处命中只能有一行。用部分索引而不是普通唯一索引，
+-- 因为文件被标记删除后，同路径重新出现必须能再插入一行。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_live_unique
+    ON events(agent_id, path, rule_id, match_hash) WHERE file_deleted = 0;
+"#;
+
+const SCHEMA: &str = r#"
+-- 一台被监控终端（客户端）。
+CREATE TABLE IF NOT EXISTS agents (
+    id            TEXT PRIMARY KEY,          -- 客户端上报的 agent_id（uuid）
+    hostname      TEXT NOT NULL,
+    username      TEXT NOT NULL DEFAULT '',  -- 终端使用者，可空
+    platform      TEXT NOT NULL DEFAULT '',
+    version       TEXT NOT NULL DEFAULT '',
+    first_seen    INTEGER NOT NULL,
+    last_seen     INTEGER NOT NULL,
+    rule_revision INTEGER NOT NULL DEFAULT 0, -- 客户端当前应用的规则版本
+    remote_addr   TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_agents_host ON agents(hostname);
+CREATE INDEX IF NOT EXISTS idx_agents_user ON agents(username);
+CREATE INDEX IF NOT EXISTS idx_agents_last_seen ON agents(last_seen DESC);
 
 -- 全局规则集：整份文档按版本保存，便于回滚与审计。
 CREATE TABLE IF NOT EXISTS rule_sets (
@@ -101,7 +137,11 @@ CREATE TABLE IF NOT EXISTS agent_commands (
     message     TEXT NOT NULL DEFAULT '',
     created_by  TEXT NOT NULL DEFAULT '',
     created_at  INTEGER NOT NULL,
-    updated_at  INTEGER NOT NULL
+    updated_at  INTEGER NOT NULL,
+    -- 认领时间：客户端拉取后置位，避免 10 秒轮询期间重复执行同一条指令。
+    claimed_at  INTEGER NOT NULL DEFAULT 0,
+    -- 过期时间（0 = 永不过期）。离线终端不该在几个月后突然执行删除指令。
+    expires_at  INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_commands_agent_status ON agent_commands(agent_id, status);
@@ -123,12 +163,111 @@ CREATE TABLE IF NOT EXISTS admin_users (
 );
 "#;
 
+fn schema_sql() -> String {
+    // 注意：`events` 的索引不在这里建。旧库可能还带着重复行，
+    // 必须先跑 `migrate_legacy_events` 收敛，再建部分唯一索引。
+    format!("{}\n{SCHEMA}", events_table_sql("events"))
+}
+
+/// 把带旧唯一约束的 `events` 表重建成现在的结构。
+///
+/// 旧约束 `UNIQUE(agent_id, rule_id, match_hash, received_at)` 的两个毛病：
+/// 同秒内的两处不同命中会互相顶掉；换个秒又变成两行。SQLite 不能
+/// `DROP CONSTRAINT`，只能建新表 → 搬数据 → 改名。
+///
+/// 搬迁时顺带把「同一处命中跨秒产生的重复行」收敛成最新一行，
+/// 否则后面建部分唯一索引会失败。
+fn migrate_legacy_events(conn: &Connection) -> Result<()> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(sql) = existing else {
+        return Ok(());
+    };
+    // 表定义里的空白不固定，压缩后再比对。
+    let normalized: String = sql.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if !normalized.contains("UNIQUE(agent_id,rule_id,match_hash,received_at)") {
+        return Ok(());
+    }
+
+    tracing::info!("迁移 events 表：移除按接收时间去重的旧唯一约束");
+    let script = format!(
+        "BEGIN IMMEDIATE;
+         DROP TABLE IF EXISTS events_migrating;
+         {create}
+         INSERT OR IGNORE INTO events_migrating({columns}) SELECT {columns} FROM events;
+         DELETE FROM events_migrating
+          WHERE file_deleted = 0
+            AND id NOT IN (
+                SELECT MAX(id) FROM events_migrating
+                 WHERE file_deleted = 0
+                 GROUP BY agent_id, path, rule_id, match_hash
+            );
+         DROP TABLE events;
+         ALTER TABLE events_migrating RENAME TO events;
+         COMMIT;",
+        create = events_table_sql("events_migrating"),
+        columns = EVENTS_COLUMN_LIST,
+    );
+    if let Err(error) = conn.execute_batch(&script) {
+        // 事务中途失败时必须回滚，否则连接会一直停在事务里。
+        let _ = conn.execute_batch("ROLLBACK;");
+        return Err(error).context("重建 events 表失败");
+    }
+    Ok(())
+}
+
 /// 控制台管理员信息（不含密码哈希）。
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminUser {
     pub username: String,
     pub created_at: i64,
 }
+
+/// 告警列表的一行：**一个终端上的一个文件**。
+///
+/// 底层仍逐条保存每处命中（`events` 表），这样统计与导出都精确；
+/// 但控制台按「终端 + 文件」聚合成一条记录，避免一个含上百个手机号的文件
+/// 在列表里刷出上百行。`rule_count` / `hit_count` 说明该文件有多少种规则、
+/// 多少处命中，点开明细可看到逐条命中。
+#[derive(Debug, Clone, Serialize)]
+pub struct EventGroup {
+    pub agent_id: String,
+    pub hostname: String,
+    pub username: String,
+    pub path: String,
+    pub file_name: String,
+    /// 该文件当前最高危的命中（代表行）。
+    pub severity: Severity,
+    pub rule_id: String,
+    pub rule_name: String,
+    pub category: String,
+    pub masked: String,
+    pub matched: String,
+    pub line: usize,
+    pub column: usize,
+    pub snippet: String,
+    /// 该文件的命中总数与规则种类数。
+    pub hit_count: u64,
+    pub rule_count: u64,
+    /// 首次 / 最近一次命中的时间。
+    pub first_seen: i64,
+    pub last_seen: i64,
+    /// 各命中被重复上报的次数之和。
+    pub occurrences: u64,
+    /// 代表性命中的事件 id，供「加白名单/删除/加密」等按事件下发的接口使用。
+    pub representative_id: i64,
+    pub file_deleted: bool,
+    pub file_encrypted: bool,
+}
+
+/// SQLite 里把严重级别文本映射成可排序的序号。
+const SEVERITY_RANK: &str = "CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 \
+     WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END";
 
 /// 服务端保存的一条告警。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +291,13 @@ pub struct ServerEvent {
     pub received_at: i64,
     pub file_deleted: bool,
     pub file_encrypted: bool,
+    /// 同一处命中被重复上报的次数（1 = 首次发现）。
+    #[serde(default = "default_occurrence")]
+    pub occurrence_count: u64,
+}
+
+fn default_occurrence() -> u64 {
+    1
 }
 
 /// 服务端下发给客户端的指令。
@@ -167,6 +313,14 @@ pub struct AgentCommand {
     pub message: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// 服务端保存的某终端已上报文件状态（供还原型操作系统重启后同步，避免重复上传）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentReportedItem {
+    pub path: String,
+    pub rule_id: String,
+    pub match_hash: String,
 }
 
 impl ServerEvent {
@@ -304,14 +458,17 @@ impl ServerStore {
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.execute_batch(SCHEMA)
+        conn.execute_batch(&schema_sql())
             .with_context(|| format!("初始化服务端数据库失败 {}", path.display()))?;
         for sql in [
             "ALTER TABLE events ADD COLUMN matched TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE events ADD COLUMN file_name TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE events ADD COLUMN file_deleted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE events ADD COLUMN file_encrypted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE events ADD COLUMN occurrence_count INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE agent_commands ADD COLUMN payload TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_commands ADD COLUMN claimed_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE agent_commands ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(error) = conn.execute(sql, []) {
                 let message = error.to_string();
@@ -321,6 +478,11 @@ impl ServerStore {
                 }
             }
         }
+        migrate_legacy_events(&conn)
+            .with_context(|| format!("迁移服务端 events 表失败 {}", path.display()))?;
+        // 重建表会连带 drop 索引，这里幂等重建一次。
+        conn.execute_batch(EVENTS_INDEXES)
+            .with_context(|| format!("重建服务端索引失败 {}", path.display()))?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -382,48 +544,44 @@ impl ServerStore {
             ],
         )?;
 
-        // 同一批次内，相同文件路径只保留风险最高的一条代表性记录。
-        let mut per_file: Vec<&IncomingFinding> = Vec::with_capacity(batch.findings.len());
-        let mut path_index: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        for finding in &batch.findings {
-            let path_key = finding.path.trim().to_string();
-            if path_key.is_empty() {
-                per_file.push(finding);
-                continue;
-            }
-            let sev = finding
-                .severity
-                .trim()
-                .parse::<Severity>()
-                .unwrap_or(Severity::Medium);
-            if let Some(&idx) = path_index.get(&path_key) {
-                let prev_sev = per_file[idx]
-                    .severity
-                    .trim()
-                    .parse::<Severity>()
-                    .unwrap_or(Severity::Medium);
-                if sev > prev_sev {
-                    per_file[idx] = finding;
-                }
-            } else {
-                path_index.insert(path_key, per_file.len());
-                per_file.push(finding);
-            }
-        }
-
+        // 去重维度是「同一终端 + 同一文件 + 同一规则 + 同一处命中」：
+        // 重复上报只累加 occurrence_count，不同规则/不同值各自成行。
+        //
+        // 老逻辑有两处收敛会丢数据：
+        // 1. 同批次内按 path 只留最高危一条 → 同一文件的多种敏感类型只剩 1 条；
+        // 2. 跨批次只要该 path 已有未删除事件就整条跳过 → 后来出现的
+        //    critical 命中（例如私钥）也会被静默丢弃。
         let mut inserted = 0usize;
         {
-            let mut exists_stmt = tx.prepare(
-                "SELECT 1 FROM events WHERE agent_id = ?1 AND path = ?2 AND file_deleted = 0 LIMIT 1",
+            let mut update_stmt = tx.prepare(
+                "UPDATE events
+                    SET received_at = ?1,
+                        occurrence_count = occurrence_count + 1,
+                        severity = ?2,
+                        masked = ?3,
+                        matched = ?4,
+                        snippet = ?5,
+                        line = ?6,
+                        column_no = ?7,
+                        event_time = ?8,
+                        hostname = ?9,
+                        username = ?10,
+                        file_name = ?11
+                  WHERE id = (
+                        SELECT id FROM events
+                         WHERE agent_id = ?12 AND path = ?13 AND rule_id = ?14
+                           AND match_hash = ?15 AND file_deleted = 0
+                         ORDER BY id DESC LIMIT 1
+                  )",
             )?;
-            let mut stmt = tx.prepare(
+            let mut insert_stmt = tx.prepare(
                 "INSERT OR IGNORE INTO events(
                     agent_id, hostname, username, rule_id, rule_name, category, severity,
-                    masked, matched, file_name, path, line, column_no, snippet, match_hash, event_time, received_at
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    masked, matched, file_name, path, line, column_no, snippet, match_hash,
+                    event_time, received_at, occurrence_count
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1)",
             )?;
-            for finding in per_file {
+            for finding in &batch.findings {
                 let severity = finding
                     .severity
                     .trim()
@@ -436,14 +594,6 @@ impl ServerStore {
                     finding.matched.trim()
                 };
                 let path = finding.path.trim();
-                if !path.is_empty()
-                    && exists_stmt
-                        .query_row(params![agent_id, path], |_| Ok(true))
-                        .optional()?
-                        .unwrap_or(false)
-                {
-                    continue;
-                }
                 let file_name = extract_file_name(&finding.file_name, path);
                 // match_hash 缺失时用内容摘要兜底，保证去重仍然有效。
                 let match_hash = if finding.match_hash.trim().is_empty() {
@@ -451,7 +601,37 @@ impl ServerStore {
                 } else {
                     finding.match_hash.trim().to_string()
                 };
-                let changed = stmt.execute(params![
+                let line = finding.line.max(0);
+                let column = finding.column.max(0);
+                let event_time = finding.time.trim();
+
+                // 空路径无法安全定位，直接新增，不参与「同文件去重」。
+                let updated = if path.is_empty() {
+                    0
+                } else {
+                    update_stmt.execute(params![
+                        now,
+                        severity.as_str(),
+                        masked,
+                        matched,
+                        finding.snippet.trim(),
+                        line,
+                        column,
+                        event_time,
+                        hostname,
+                        username,
+                        file_name,
+                        agent_id,
+                        path,
+                        finding.rule_id.trim(),
+                        match_hash,
+                    ])?
+                };
+                if updated > 0 {
+                    continue;
+                }
+                // 并发下可能撞上「未删除唯一索引」，IGNORE 后返回 0，不计入新增。
+                let changed = insert_stmt.execute(params![
                     agent_id,
                     hostname,
                     username,
@@ -463,11 +643,11 @@ impl ServerStore {
                     matched,
                     file_name,
                     path,
-                    finding.line.max(0),
-                    finding.column.max(0),
+                    line,
+                    column,
                     finding.snippet.trim(),
                     match_hash,
-                    finding.time.trim(),
+                    event_time,
                     now,
                 ])?;
                 inserted += changed;
@@ -573,73 +753,7 @@ impl ServerStore {
     // ------------------------------------------------------------- events --
 
     pub fn events(&self, filter: &EventFilter) -> Result<(Vec<ServerEvent>, u64)> {
-        let mut clauses: Vec<String> = Vec::new();
-        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-
-        if !filter.user.trim().is_empty() {
-            clauses.push("(username = ? OR hostname = ?)".to_string());
-            args.push(Box::new(filter.user.trim().to_string()));
-            args.push(Box::new(filter.user.trim().to_string()));
-        }
-        if !filter.hostname.trim().is_empty() {
-            clauses.push("hostname = ?".to_string());
-            args.push(Box::new(filter.hostname.trim().to_string()));
-        }
-        if !filter.category.trim().is_empty() {
-            clauses.push("category = ?".to_string());
-            args.push(Box::new(filter.category.trim().to_string()));
-        }
-        if !filter.severity.trim().is_empty() {
-            // 支持 "high" 单值，也支持 "high,critical" 多选。
-            let values: Vec<String> = filter
-                .severity
-                .split(',')
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty())
-                .collect();
-            if !values.is_empty() {
-                let placeholders = values.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                clauses.push(format!("severity IN ({placeholders})"));
-                for value in values {
-                    args.push(Box::new(value));
-                }
-            }
-        }
-        if !filter.rule_id.trim().is_empty() {
-            clauses.push("rule_id = ?".to_string());
-            args.push(Box::new(filter.rule_id.trim().to_string()));
-        }
-        if !filter.q.trim().is_empty() {
-            clauses.push(
-                "(masked LIKE ? ESCAPE '\\' OR matched LIKE ? ESCAPE '\\' OR file_name LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR snippet LIKE ? ESCAPE '\\' OR rule_name LIKE ? ESCAPE '\\' OR hostname LIKE ? ESCAPE '\\' OR username LIKE ? ESCAPE '\\')"
-                    .to_string(),
-            );
-            let mut escaped = String::with_capacity(filter.q.trim().len());
-            for ch in filter.q.trim().chars() {
-                if matches!(ch, '\\' | '%' | '_') {
-                    escaped.push('\\');
-                }
-                escaped.push(ch);
-            }
-            let pattern = format!("%{escaped}%");
-            for _ in 0..8 {
-                args.push(Box::new(pattern.clone()));
-            }
-        }
-        if let Some(since) = filter.since {
-            clauses.push("received_at >= ?".to_string());
-            args.push(Box::new(since));
-        }
-        if let Some(until) = filter.until {
-            clauses.push("received_at <= ?".to_string());
-            args.push(Box::new(until));
-        }
-
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", clauses.join(" AND "))
-        };
+        let (where_sql, args) = event_where(filter);
 
         let limit = filter.limit.unwrap_or(100).clamp(1, 1000);
         let offset = filter.offset.unwrap_or(0);
@@ -653,7 +767,8 @@ impl ServerStore {
 
         let mut stmt = conn.prepare(&format!(
             "SELECT id, agent_id, hostname, username, rule_id, rule_name, category, severity,
-                    masked, matched, file_name, path, line, column_no, snippet, event_time, received_at, file_deleted, file_encrypted
+                    masked, matched, file_name, path, line, column_no, snippet, event_time, received_at, file_deleted, file_encrypted,
+                    occurrence_count
              FROM events{where_sql}
              ORDER BY received_at DESC, id DESC LIMIT ? OFFSET ?"
         ))?;
@@ -668,10 +783,137 @@ impl ServerStore {
         Ok((events, total.max(0) as u64))
     }
 
+    /// 告警列表（按「终端 + 文件」聚合）。
+    ///
+    /// 返回的每一行是一个文件：级别取该文件最高危的命中，`rule_count` /
+    /// `hit_count` 说明它命中了多少种规则、多少处，明细走 [`Self::event_hits`]。
+    /// 这样 100 个手机号也只是 1 行，而不是 100 行。
+    pub fn event_groups(&self, filter: &EventFilter) -> Result<(Vec<EventGroup>, u64, u64)> {
+        let (where_sql, args) = event_where(filter);
+        let limit = filter.limit.unwrap_or(100).clamp(1, 1000);
+        let offset = filter.offset.unwrap_or(0);
+        let conn = self.conn()?;
+
+        // 文件数（列表行数）与命中总数（底层事件数）分别统计：
+        // 列表按文件展示，但用户仍需要知道底下有多少处命中。
+        let total: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM events{where_sql} GROUP BY agent_id, path)"
+            ),
+            rusqlite::params_from_iter(args.iter().map(|value| value.as_ref())),
+            |row| row.get(0),
+        )?;
+        let hit_total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM events{where_sql}"),
+            rusqlite::params_from_iter(args.iter().map(|value| value.as_ref())),
+            |row| row.get(0),
+        )?;
+
+        let sql = format!(
+            "WITH filtered AS (SELECT * FROM events{where_sql}),
+                  agg AS (
+                    SELECT agent_id, path,
+                           COUNT(*) AS hit_count,
+                           COUNT(DISTINCT rule_id) AS rule_count,
+                           MIN(received_at) AS first_seen,
+                           MAX(received_at) AS last_seen,
+                           SUM(occurrence_count) AS occurrences
+                      FROM filtered
+                     GROUP BY agent_id, path
+                  ),
+                  rep AS (
+                    SELECT * FROM (
+                      SELECT f.*, ROW_NUMBER() OVER (
+                        PARTITION BY agent_id, path
+                        ORDER BY {SEVERITY_RANK} DESC, f.line ASC, f.id ASC
+                      ) AS rn
+                        FROM filtered f
+                    ) WHERE rn = 1
+                  )
+             SELECT rep.id, rep.agent_id, rep.hostname, rep.username, rep.rule_id, rep.rule_name,
+                    rep.category, rep.severity, rep.masked, rep.matched, rep.file_name, rep.path,
+                    rep.line, rep.column_no, rep.snippet, rep.received_at,
+                    rep.file_deleted, rep.file_encrypted,
+                    agg.hit_count, agg.rule_count, agg.first_seen, agg.last_seen, agg.occurrences
+               FROM rep JOIN agg ON agg.agent_id = rep.agent_id AND agg.path = rep.path
+              ORDER BY agg.last_seen DESC, rep.id DESC
+              LIMIT ? OFFSET ?"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut all_args: Vec<Box<dyn rusqlite::ToSql>> = args;
+        all_args.push(Box::new(limit as i64));
+        all_args.push(Box::new(offset as i64));
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(all_args.iter().map(|value| value.as_ref())),
+            |row| {
+                let severity: String = row.get(7)?;
+                let masked: String = row.get(8)?;
+                let matched: String = row.get(9)?;
+                let file_name: String = row.get(10)?;
+                let path: String = row.get(11)?;
+                Ok(EventGroup {
+                    representative_id: row.get(0)?,
+                    agent_id: row.get(1)?,
+                    hostname: row.get(2)?,
+                    username: row.get(3)?,
+                    rule_id: row.get(4)?,
+                    rule_name: row.get(5)?,
+                    category: row.get(6)?,
+                    severity: severity.parse().unwrap_or(Severity::Medium),
+                    matched: if matched.is_empty() {
+                        masked.clone()
+                    } else {
+                        matched
+                    },
+                    masked,
+                    file_name: extract_file_name(&file_name, &path),
+                    path,
+                    line: row.get::<_, i64>(12)?.max(0) as usize,
+                    column: row.get::<_, i64>(13)?.max(0) as usize,
+                    snippet: row.get(14)?,
+                    last_seen: row.get(21)?,
+                    file_deleted: row.get::<_, i64>(16).unwrap_or(0) != 0,
+                    file_encrypted: row.get::<_, i64>(17).unwrap_or(0) != 0,
+                    hit_count: row.get::<_, i64>(18)?.max(0) as u64,
+                    rule_count: row.get::<_, i64>(19)?.max(0) as u64,
+                    first_seen: row.get(20)?,
+                    occurrences: row.get::<_, i64>(22).unwrap_or(0).max(0) as u64,
+                })
+            },
+        )?;
+        let groups = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok((groups, total.max(0) as u64, hit_total.max(0) as u64))
+    }
+
+    /// 某个终端上某个文件的全部命中明细（用于列表展开）。
+    pub fn event_hits(&self, agent_id: &str, path: &str, limit: usize) -> Result<Vec<ServerEvent>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, agent_id, hostname, username, rule_id, rule_name, category, severity,
+                    masked, matched, file_name, path, line, column_no, snippet, event_time, received_at, file_deleted, file_encrypted,
+                    occurrence_count
+               FROM events
+              WHERE agent_id = ?1 AND path = ?2
+              ORDER BY {SEVERITY_RANK} DESC, line ASC, id ASC
+              LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(
+            params![agent_id.trim(), path, limit.clamp(1, 2000) as i64],
+            map_event,
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// 总体概览：事件数、按级别分布、按类型分布、Agent 数。
     pub fn overview(&self) -> Result<serde_json::Value> {
         let conn = self.conn()?;
         let events: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
+        // 列表按文件聚合，概览也要给出文件数，否则「N 条告警」与列表行数对不上。
+        let files: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM events GROUP BY agent_id, path)",
+            [],
+            |row| row.get(0),
+        )?;
         let agents: i64 = conn.query_row("SELECT COUNT(*) FROM agents", [], |row| row.get(0))?;
         let today_start = crate::util::now_ts() - 86_400;
         let today: i64 = conn.query_row(
@@ -731,6 +973,7 @@ impl ServerStore {
 
         Ok(serde_json::json!({
             "events": events,
+            "files": files,
             "agents": agents,
             "events_24h": today,
             "by_severity": by_severity,
@@ -895,8 +1138,10 @@ impl ServerStore {
             )?;
         }
         if let Err(error) = tx.execute(
-            "DELETE FROM agent_commands WHERE status != 'pending' AND updated_at < ?1",
-            params![cutoff_ts],
+            "DELETE FROM agent_commands
+              WHERE (status != 'pending' AND updated_at < ?1)
+                 OR (status = 'pending' AND expires_at > 0 AND expires_at < ?2)",
+            params![cutoff_ts, crate::util::now_ts()],
         ) {
             tracing::warn!(error = %error, "清理历史远程指令失败");
         }
@@ -1061,13 +1306,20 @@ impl ServerStore {
     /// 客户端拉取属于本机的待执行指令。
     pub fn pending_commands_for_agent(&self, agent_id: &str) -> Result<Vec<AgentCommand>> {
         let conn = self.conn()?;
+        let now = crate::util::now_ts();
+        // 认领后超过 CLAIM_RETRY_SECS 仍未回执，才允许重新下发：
+        // 客户端每 10 秒轮询一次，没有认领标记时一条大文件加密指令会被
+        // 重复拉取、重复执行。
+        let retry_before = now - CLAIM_RETRY_SECS;
         let mut stmt = conn.prepare(
             "SELECT id, agent_id, action, target_path, payload, status, message, created_at, updated_at
              FROM agent_commands
              WHERE agent_id = ?1 AND status = 'pending'
+               AND (claimed_at = 0 OR claimed_at < ?2)
+               AND (expires_at = 0 OR expires_at > ?3)
              ORDER BY id ASC LIMIT 50",
         )?;
-        let rows = stmt.query_map(params![agent_id.trim()], |row| {
+        let rows = stmt.query_map(params![agent_id.trim(), retry_before, now], |row| {
             Ok(AgentCommand {
                 id: row.get(0)?,
                 agent_id: row.get(1)?,
@@ -1078,6 +1330,33 @@ impl ServerStore {
                 message: row.get(6)?,
                 created_at: row.get(7)?,
                 updated_at: row.get(8)?,
+            })
+        })?;
+        let commands = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for command in &commands {
+            conn.execute(
+                "UPDATE agent_commands SET claimed_at = ?1 WHERE id = ?2",
+                params![now, command.id],
+            )?;
+        }
+        Ok(commands)
+    }
+
+    /// 查询某终端在服务端已上报且未标记删除的文件状态，供客户端启动时同步防重传。
+    pub fn agent_reported_state(&self, agent_id: &str) -> Result<Vec<AgentReportedItem>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT path, rule_id, match_hash
+             FROM events
+             WHERE agent_id = ?1 AND file_deleted = 0 AND path != ''
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![agent_id.trim()], |row| {
+            Ok(AgentReportedItem {
+                path: row.get(0)?,
+                rule_id: row.get(1)?,
+                match_hash: row.get(2)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -1097,22 +1376,38 @@ impl ServerStore {
         };
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let target: Option<(String, String)> = tx
+        let target: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT action, target_path FROM agent_commands WHERE id = ?1 AND agent_id = ?2",
+                "SELECT action, target_path, status FROM agent_commands WHERE id = ?1 AND agent_id = ?2",
                 params![command_id, agent_id.trim()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let Some((action, target_path)) = target else {
+        let Some((action, target_path, current_status)) = target else {
             tx.commit()?;
             return Ok(());
         };
+        // 终态不可覆盖：重复执行（或回执重发）时，后到的 failed 不能把
+        // 已经成功的 done 改成失败，否则审计记录会自相矛盾。
+        if current_status != "pending" {
+            tracing::debug!(
+                command_id,
+                status = %current_status,
+                "指令已是终态，忽略重复回执"
+            );
+            tx.commit()?;
+            return Ok(());
+        }
         let now = crate::util::now_ts();
-        tx.execute(
-            "UPDATE agent_commands SET status = ?1, message = ?2, updated_at = ?3 WHERE id = ?4",
+        let updated = tx.execute(
+            "UPDATE agent_commands SET status = ?1, message = ?2, updated_at = ?3
+              WHERE id = ?4 AND status = 'pending'",
             params![status, message.trim(), now, command_id],
         )?;
+        if updated == 0 {
+            tx.commit()?;
+            return Ok(());
+        }
         if status == "done" {
             match action.as_str() {
                 "delete_file" => {
@@ -1271,6 +1566,81 @@ impl PurgeReport {
     }
 }
 
+/// 由过滤条件生成 `WHERE` 子句与绑定参数。
+///
+/// 逐条查询（`events`）与按文件聚合（`event_groups`）共用同一套过滤语义，
+/// 避免两处条件漂移导致「列表里筛出来的条数和明细对不上」。
+fn event_where(filter: &EventFilter) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+    if !filter.user.trim().is_empty() {
+        clauses.push("(username = ? OR hostname = ?)".to_string());
+        args.push(Box::new(filter.user.trim().to_string()));
+        args.push(Box::new(filter.user.trim().to_string()));
+    }
+    if !filter.hostname.trim().is_empty() {
+        clauses.push("hostname = ?".to_string());
+        args.push(Box::new(filter.hostname.trim().to_string()));
+    }
+    if !filter.category.trim().is_empty() {
+        clauses.push("category = ?".to_string());
+        args.push(Box::new(filter.category.trim().to_string()));
+    }
+    if !filter.severity.trim().is_empty() {
+        // 支持 "high" 单值，也支持 "high,critical" 多选。
+        let values: Vec<String> = filter
+            .severity
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+        if !values.is_empty() {
+            let placeholders = values.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            clauses.push(format!("severity IN ({placeholders})"));
+            for value in values {
+                args.push(Box::new(value));
+            }
+        }
+    }
+    if !filter.rule_id.trim().is_empty() {
+        clauses.push("rule_id = ?".to_string());
+        args.push(Box::new(filter.rule_id.trim().to_string()));
+    }
+    if !filter.q.trim().is_empty() {
+        clauses.push(
+            "(masked LIKE ? ESCAPE '\\' OR matched LIKE ? ESCAPE '\\' OR file_name LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR snippet LIKE ? ESCAPE '\\' OR rule_name LIKE ? ESCAPE '\\' OR hostname LIKE ? ESCAPE '\\' OR username LIKE ? ESCAPE '\\')"
+                .to_string(),
+        );
+        let mut escaped = String::with_capacity(filter.q.trim().len());
+        for ch in filter.q.trim().chars() {
+            if matches!(ch, '\\' | '%' | '_') {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+        let pattern = format!("%{escaped}%");
+        for _ in 0..8 {
+            args.push(Box::new(pattern.clone()));
+        }
+    }
+    if let Some(since) = filter.since {
+        clauses.push("received_at >= ?".to_string());
+        args.push(Box::new(since));
+    }
+    if let Some(until) = filter.until {
+        clauses.push("received_at <= ?".to_string());
+        args.push(Box::new(until));
+    }
+
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    (where_sql, args)
+}
+
 fn extract_file_name(file_name: &str, path: &str) -> String {
     let trimmed = file_name.trim();
     if !trimmed.is_empty() {
@@ -1313,6 +1683,7 @@ fn map_event(row: &Row<'_>) -> rusqlite::Result<ServerEvent> {
         received_at: row.get(16)?,
         file_deleted: row.get::<_, i64>(17).unwrap_or(0) != 0,
         file_encrypted: row.get::<_, i64>(18).unwrap_or(0) != 0,
+        occurrence_count: row.get::<_, i64>(19).unwrap_or(1).max(1) as u64,
     })
 }
 
@@ -1325,10 +1696,20 @@ fn insert_command_tx(
     actor: &str,
 ) -> Result<AgentCommand> {
     let now = crate::util::now_ts();
+    let expires_at = now + COMMAND_TTL_SECS;
     tx.execute(
-        "INSERT INTO agent_commands(agent_id, action, target_path, payload, status, message, created_by, created_at, updated_at)
-         VALUES(?1, ?2, ?3, ?4, 'pending', '', ?5, ?6, ?6)",
-        params![agent_id, action, target_path, payload, actor, now],
+        "INSERT INTO agent_commands(agent_id, action, target_path, payload, status, message,
+                                     created_by, created_at, updated_at, claimed_at, expires_at)
+         VALUES(?1, ?2, ?3, ?4, 'pending', '', ?5, ?6, ?6, 0, ?7)",
+        params![
+            agent_id,
+            action,
+            target_path,
+            payload,
+            actor,
+            now,
+            expires_at
+        ],
     )?;
     let id = tx.last_insert_rowid();
     let detail = if target_path.is_empty() {
@@ -1375,40 +1756,219 @@ mod tests {
         }
     }
 
+    /// 列表按「终端 + 文件」聚合：一个文件命中 4 种规则只占 1 行，
+    /// 但明细仍能取到 4 条（100 个手机号不会刷出 100 行）。
     #[test]
-    fn ingest_dedupes_same_file_until_deleted() -> Result<()> {
+    fn event_groups_collapse_hits_per_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = ServerStore::open(&dir.path().join("srv.db"))?;
-        let batch1 = IncomingBatch {
+        let batch = IncomingBatch {
             agent_id: "agent-1".to_string(),
             hostname: "host-1".to_string(),
             username: "user-1".to_string(),
             platform: "linux".to_string(),
-            version: "0.3.1".to_string(),
-            rule_revision: 1,
+            version: "0.3.2".to_string(),
+            rule_revision: 0,
             findings: vec![
-                mk_finding("low", "low", "/tmp/a.txt", "h1"),
-                mk_finding("crit", "critical", "/tmp/a.txt", "h2"),
+                mk_finding("cn_id_card", "high", "/tmp/leak.txt", "h1"),
+                mk_finding("cn_mobile", "medium", "/tmp/leak.txt", "h2"),
+                mk_finding("email", "medium", "/tmp/leak.txt", "h3"),
+                mk_finding("private_key", "critical", "/tmp/leak.txt", "h4"),
+                mk_finding("cn_id_card", "high", "/tmp/other.txt", "h5"),
             ],
         };
-        assert_eq!(store.ingest(&batch1, "127.0.0.1")?, 1);
+        assert_eq!(store.ingest(&batch, "127.0.0.1")?, 5);
+
+        let (groups, total, hits_total) = store.event_groups(&EventFilter::default())?;
+        assert_eq!(total, 2, "两个文件应聚合成两行，而不是五行");
+        assert_eq!(hits_total, 5, "底层仍是 5 条命中");
+
+        let leak = groups
+            .iter()
+            .find(|group| group.path == "/tmp/leak.txt")
+            .unwrap();
+        assert_eq!(leak.hit_count, 4, "该文件命中 4 处");
+        assert_eq!(leak.rule_count, 4, "覆盖 4 种规则");
+        assert_eq!(leak.severity, Severity::Critical, "列表级别取最高危");
+        assert_eq!(leak.rule_id, "private_key", "代表行应为最高危那条");
+        assert!(leak.file_name.ends_with("leak.txt"), "{}", leak.file_name);
+
+        let other = groups
+            .iter()
+            .find(|group| group.path == "/tmp/other.txt")
+            .unwrap();
+        assert_eq!(other.rule_count, 1);
+        assert_eq!(other.hit_count, 1);
+
+        let hits = store.event_hits("agent-1", "/tmp/leak.txt", 100)?;
+        assert_eq!(hits.len(), 4, "明细应取到全部 4 条命中");
+        assert_eq!(hits[0].severity, Severity::Critical, "明细按级别降序");
+        Ok(())
+    }
+
+    /// 指令队列：拉取即认领（不重复下发）、过期不下发、终态不可被覆盖。
+    #[test]
+    fn pending_commands_are_claimed_once_and_respect_ttl() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ServerStore::open(&dir.path().join("srv.db"))?;
+        store.touch_agent("agent-1", "host-1", "u1", "linux", "0.3.2", "127.0.0.1")?;
+        let cmd = store.enqueue_agent_command("agent-1", "stop", "admin")?;
+
+        let first = store.pending_commands_for_agent("agent-1")?;
+        assert_eq!(first.len(), 1, "首次拉取应下发指令");
+        assert_eq!(first[0].id, cmd.id);
+        assert!(
+            store.pending_commands_for_agent("agent-1")?.is_empty(),
+            "已认领的指令不应在 10 秒轮询里重复下发"
+        );
+
+        store.ack_command("agent-1", cmd.id, "done", "ok")?;
+        assert!(store.pending_commands_for_agent("agent-1")?.is_empty());
+
+        // 重复/迟到的失败回执不能把 done 改回 failed。
+        store.ack_command("agent-1", cmd.id, "failed", "late")?;
+        let status: String = store.conn()?.query_row(
+            "SELECT status FROM agent_commands WHERE id = ?1",
+            params![cmd.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(status, "done", "终态不应被后到的回执覆盖");
+
+        // 过期指令不再下发（离线终端不该执行很久以前的删除动作）。
+        let expired = store.enqueue_agent_command("agent-1", "uninstall", "admin")?;
+        store.conn()?.execute(
+            "UPDATE agent_commands SET expires_at = ?1 WHERE id = ?2",
+            params![crate::util::now_ts() - 10, expired.id],
+        )?;
+        assert!(
+            store.pending_commands_for_agent("agent-1")?.is_empty(),
+            "过期指令不应下发"
+        );
+        Ok(())
+    }
+
+    /// 回归：旧库的 `UNIQUE(..., received_at)` 必须被迁移掉，
+    /// 且历史上跨秒产生的重复行要收敛成一条，否则部分唯一索引建不起来。
+    #[test]
+    fn migrates_legacy_events_unique_constraint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                r#"
+                CREATE TABLE events (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id      TEXT NOT NULL,
+                    hostname      TEXT NOT NULL,
+                    username      TEXT NOT NULL DEFAULT '',
+                    rule_id       TEXT NOT NULL,
+                    rule_name     TEXT NOT NULL,
+                    category      TEXT NOT NULL DEFAULT '',
+                    severity      TEXT NOT NULL,
+                    masked        TEXT NOT NULL DEFAULT '',
+                    matched       TEXT NOT NULL DEFAULT '',
+                    file_name     TEXT NOT NULL DEFAULT '',
+                    path          TEXT NOT NULL DEFAULT '',
+                    line          INTEGER NOT NULL DEFAULT 0,
+                    column_no     INTEGER NOT NULL DEFAULT 0,
+                    snippet       TEXT NOT NULL DEFAULT '',
+                    match_hash    TEXT NOT NULL DEFAULT '',
+                    event_time    TEXT NOT NULL DEFAULT '',
+                    received_at   INTEGER NOT NULL,
+                    file_deleted  INTEGER NOT NULL DEFAULT 0,
+                    file_encrypted INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(agent_id, rule_id, match_hash, received_at)
+                );
+                INSERT INTO events(agent_id, hostname, rule_id, rule_name, severity, masked, path, match_hash, received_at)
+                VALUES ('a1','h1','r1','R1','high','m','/tmp/a.txt','h1',100),
+                       ('a1','h1','r1','R1','high','m','/tmp/a.txt','h1',200);
+                "#,
+            )?;
+        }
+
+        let store = ServerStore::open(&path)?;
+        let (events, total) = store.events(&EventFilter::default())?;
+        assert_eq!(total, 1, "跨秒重复的历史行应收敛成一条");
+        assert_eq!(events[0].occurrence_count, 1);
+
+        // 迁移后仍能正常累加，说明新表结构与去重逻辑都生效。
+        let batch = IncomingBatch {
+            agent_id: "a1".to_string(),
+            hostname: "h1".to_string(),
+            username: String::new(),
+            platform: String::new(),
+            version: String::new(),
+            rule_revision: 0,
+            findings: vec![mk_finding("r1", "high", "/tmp/a.txt", "h1")],
+        };
+        assert_eq!(store.ingest(&batch, "127.0.0.1")?, 0);
         let (events, total) = store.events(&EventFilter::default())?;
         assert_eq!(total, 1);
-        assert_eq!(events[0].rule_id, "crit");
+        assert_eq!(events[0].occurrence_count, 2);
+        Ok(())
+    }
 
-        // 同一终端同一未删除文件再次上报不同命中，不再新增重复记录。
-        let batch2 = IncomingBatch {
-            findings: vec![mk_finding("high", "high", "/tmp/a.txt", "h3")],
-            ..batch1.clone()
+    /// 回归：同一文件的多条规则曾因「按路径收敛」只留最高危一条，
+    /// 后来的更高危命中（私钥）也会被丢弃。现在必须逐条保留。
+    #[test]
+    fn ingest_keeps_every_rule_per_file_and_accumulates_repeats() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ServerStore::open(&dir.path().join("srv.db"))?;
+        let batch = IncomingBatch {
+            agent_id: "agent-1".to_string(),
+            hostname: "host-1".to_string(),
+            username: "user-1".to_string(),
+            platform: "linux".to_string(),
+            version: "0.3.2".to_string(),
+            rule_revision: 1,
+            findings: vec![
+                mk_finding("cn_id_card", "high", "/tmp/a.txt", "h-id"),
+                mk_finding("cn_mobile", "medium", "/tmp/a.txt", "h-mobile"),
+                mk_finding("private_key", "critical", "/tmp/a.txt", "h-key"),
+            ],
         };
-        assert_eq!(store.ingest(&batch2, "127.0.0.1")?, 0);
-        assert_eq!(store.events(&EventFilter::default())?.1, 1);
+        assert_eq!(
+            store.ingest(&batch, "127.0.0.1")?,
+            3,
+            "三条不同规则都应入库"
+        );
 
-        // 标记文件已删除后，重新出现的同路径文件可以正常记录新告警。
+        let (events, total) = store.events(&EventFilter::default())?;
+        assert_eq!(total, 3, "同一文件不应被收敛成一条");
+        assert!(
+            events
+                .iter()
+                .any(|event| event.rule_id == "private_key" && event.severity == Severity::Critical),
+            "critical 命中不能被丢弃"
+        );
+
+        // 重复上报同一批：不新增事件行，只累加出现次数。
+        assert_eq!(
+            store.ingest(&batch, "127.0.0.1")?,
+            0,
+            "重复上报不应新增事件"
+        );
+        let (events, total) = store.events(&EventFilter::default())?;
+        assert_eq!(total, 3);
+        assert!(
+            events.iter().all(|event| event.occurrence_count == 2),
+            "重复上报应累加 occurrence_count：{:?}",
+            events
+                .iter()
+                .map(|event| (event.rule_id.clone(), event.occurrence_count))
+                .collect::<Vec<_>>()
+        );
+
+        // 文件标记删除后，同路径再次出现应能产生新事件。
         let cmd = store.enqueue_delete_file(events[0].id, "admin")?;
         store.ack_command("agent-1", cmd.id, "done", "deleted")?;
-        assert_eq!(store.ingest(&batch2, "127.0.0.1")?, 1);
-        assert_eq!(store.events(&EventFilter::default())?.1, 2);
+        assert_eq!(
+            store.ingest(&batch, "127.0.0.1")?,
+            3,
+            "删除后重新出现应重新入库"
+        );
+        assert_eq!(store.events(&EventFilter::default())?.1, 6);
         Ok(())
     }
 }

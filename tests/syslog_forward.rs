@@ -46,9 +46,10 @@ fn scan_forwards_masked_findings_over_syslog() -> anyhow::Result<()> {
     let rules = RuleSet::build(&config.rules)?;
     let scanner = Scanner::new(Arc::new(config.clone()), store, rules)?;
     let summary = scanner.scan_roots(std::slice::from_ref(&docs), false);
-    assert_eq!(
-        summary.findings, 1,
-        "同一文件多条命中应收敛为 1 条代表性记录"
+    assert!(
+        summary.findings >= 2,
+        "身份证与手机应各自成条（不再收敛成一条）：{}",
+        summary.findings
     );
     scanner.flush_syslog();
 

@@ -8,6 +8,7 @@
     users: [],
     events: [],
     eventsTotal: 0,
+    eventsHits: 0,
     facets: { users: [], hostnames: [], categories: [], severities: [] },
     agents: [],
     rules: null,
@@ -289,7 +290,7 @@
     var i;
     for (i = 0; i < days; i++) buckets.push(0);
     (events || []).forEach(function (event) {
-      var t = Number(event.received_at) || 0;
+      var t = Number(event.last_seen || event.received_at) || 0;
       if (!t) return;
       var daysAgo = Math.floor((now - t) / 86400);
       if (daysAgo >= 0 && daysAgo < days) buckets[days - 1 - daysAgo]++;
@@ -423,13 +424,15 @@
         ? recentEvents.map(function (event) {
             var color = SEV_COLOR[event.severity] || '#999';
             return (
-              '<div class="vd-event-row" data-event-id="' + esc(event.id) + '">' +
+              '<div class="vd-event-row" data-event-id="' + esc(event.representative_id || event.id) + '">' +
               '<span class="vd-event-row__desc-wrap">' +
               '<i class="vd-event-row__dot" style="background:' + color + '"></i>' +
               '<span class="vd-event-row__desc" title="' + esc(event.rule_name || event.rule_id) + '">' +
               esc(event.rule_name || event.rule_id) + ' · ' + esc(event.username || event.hostname || '—') +
               '</span></span>' +
-              '<span class="vd-event-row__time">' + esc(fmtTs(event.received_at)) + '</span>' +
+              '<span class="vd-event-row__time">' +
+              esc(fmtTs(event.last_seen || event.received_at)) +
+              '</span>' +
               '</div>'
             );
           }).join('')
@@ -521,7 +524,11 @@
         '<div class="vd-chart-head"><span class="vd-chart-head__title">告警趋势</span>' +
         '<span class="vd-chart-head__sub">近 14 天</span></div>' +
         '<div class="vd-chart"><div class="vd-chart__canvas">' + overviewTrendSvg(allEvents) + '</div>' +
-        '<div class="vd-legend"><span><i style="background:#1770e6"></i>告警数（当前 ' + num(data.events) + ' 条）</span></div>' +
+        '<div class="vd-legend"><span><i style="background:#1770e6"></i>告警文件（当前 ' +
+        num(data.files == null ? data.events : data.files) +
+        ' 个 / ' +
+        num(data.events) +
+        ' 处命中）</span></div>' +
         '</div></div></section>';
 
       var html =
@@ -698,6 +705,7 @@
       var data = results[0];
       state.events = data.items || [];
       state.eventsTotal = data.total || 0;
+      state.eventsHits = data.hits_total || 0;
       $('#view').innerHTML = eventsHtml();
       bindFilterInputs();
     });
@@ -722,6 +730,50 @@
     );
   }
 
+  // 一个文件命中的全部规则明细（列表行展开时渲染）。
+  function hitsRowHtml(hits) {
+    var body = (hits || [])
+      .map(function (hit) {
+        return (
+          '<tr>' +
+          '<td>' +
+          sevBadge(hit.severity) +
+          '</td>' +
+          '<td>' +
+          esc(hit.rule_name || hit.rule_id) +
+          '<div class="rule-id">' +
+          esc(hit.rule_id) +
+          '</div></td>' +
+          '<td class="cell-mono" style="word-break:break-all">' +
+          esc(hit.masked || '—') +
+          '</td>' +
+          '<td class="cell-sub" style="white-space:nowrap">第 ' +
+          num(hit.line) +
+          ' 行</td>' +
+          '<td class="cell-sub" style="max-width:420px;word-break:break-all">' +
+          esc(hit.snippet || '—') +
+          '</td>' +
+          '<td class="cell-sub">' +
+          (Number(hit.occurrence_count) > 1 ? '重复 ' + num(hit.occurrence_count) + ' 次' : '—') +
+          '</td>' +
+          '</tr>'
+        );
+      })
+      .join('');
+    return (
+      '<tr class="hits-row"><td colspan="9" style="background:#f7f8fa;padding:10px 14px">' +
+      '<div class="small muted" style="margin-bottom:6px">该文件的全部命中（' +
+      num((hits || []).length) +
+      ' 处）</div>' +
+      '<table class="grid" style="margin:0"><thead><tr>' +
+      '<th style="width:90px">级别</th><th style="width:220px">规则</th><th>脱敏值</th>' +
+      '<th style="width:90px">位置</th><th>上下文</th><th style="width:90px">重复</th>' +
+      '</tr></thead><tbody>' +
+      body +
+      '</tbody></table></td></tr>'
+    );
+  }
+
   function eventsHtml() {
     var users = (state.facets.users || [])
       .map(function (user) {
@@ -741,7 +793,33 @@
 
     var rows = state.events.length
       ? state.events
-          .map(function (event) {
+          .map(function (group) {
+            // 列表已按「终端 + 文件」聚合：这里把聚合行映射成原字段名，
+            // 下面的单元格模板保持不变，减少改动面。
+            var event = {
+              id: group.representative_id,
+              received_at: group.last_seen,
+              file_name: group.file_name,
+              path: group.path,
+              line: group.line,
+              column: group.column,
+              matched: group.matched,
+              masked: group.masked,
+              snippet: group.snippet,
+              severity: group.severity,
+              rule_id: group.rule_id,
+              rule_name: group.rule_name,
+              category: group.category,
+              username: group.username,
+              hostname: group.hostname,
+              file_deleted: group.file_deleted,
+              file_encrypted: group.file_encrypted,
+              rule_count: Number(group.rule_count) || 1,
+              hit_count: Number(group.hit_count) || 1,
+              first_seen: group.first_seen,
+              agent_id: group.agent_id
+            };
+            var multi = event.rule_count > 1 || event.hit_count > 1;
             var fileName =
               event.file_name ||
               (event.path ? String(event.path).split(/[/\\]/).filter(Boolean).pop() : '') ||
@@ -759,7 +837,13 @@
               esc(relative(event.received_at)) +
               '<div class="cell-sub" style="font-size:11px">' +
               esc(fmtTs(event.received_at)) +
-              '</div></td>' +
+              '</div>' +
+              (multi
+                ? '<div class="cell-sub" style="font-size:11px">首次 ' +
+                  esc(fmtTs(event.first_seen)) +
+                  '</div>'
+                : '') +
+              '</td>' +
               '<td><strong>' +
               esc(event.username || event.hostname) +
               '</strong><div class="cell-sub">' +
@@ -768,9 +852,15 @@
               '<td>' +
               sevBadge(event.severity) +
               '</td>' +
-              '<td><span class="pill">' +
-              esc(categoryLabel(event.category)) +
-              '</span></td>' +
+              '<td>' +
+              (multi
+                ? '<span class="pill">' +
+                  num(event.rule_count) +
+                  ' 种 / ' +
+                  num(event.hit_count) +
+                  ' 处</span>'
+                : '<span class="pill">1 处</span>') +
+              '</td>' +
               '<td>' +
               esc(event.rule_name || event.rule_id) +
               '<div class="rule-id">' +
@@ -800,6 +890,13 @@
               esc(event.snippet || '—') +
               '</td>' +
               '<td style="white-space:nowrap">' +
+              (multi
+                ? '<button class="btn btn-sm" data-action="toggle-event-hits" data-agent="' +
+                  esc(event.agent_id) +
+                  '" data-path="' +
+                  esc(event.path || '') +
+                  '">查看明细</button> '
+                : '') +
               '<button class="btn btn-sm" data-action="whitelist-event" data-path="' +
               esc(event.path || '') +
               '" data-value="' +
@@ -864,7 +961,9 @@
       '</tbody></table></div>' +
       '<div class="pager"><span>共 ' +
       num(state.eventsTotal) +
-      ' 条，当前 ' +
+      ' 个文件 / ' +
+      num(state.eventsHits) +
+      ' 处命中，当前 ' +
       from +
       '–' +
       to +
@@ -1048,8 +1147,8 @@
 
     var policy = current.policy || {
       scan_roots: [],
-      full_scan_interval_hours: 24,
-      scan_on_startup: true,
+      full_scan_interval_hours: null,
+      scan_on_startup: null,
       allow_globs: [],
       allow_values: []
     };
@@ -1067,14 +1166,16 @@
       esc((policy.scan_roots || []).join('\n')) +
       '</textarea></label>' +
       '<div style="display:grid;gap:12px">' +
-      '<label class="field"><span>定时扫描间隔（小时，0 表示关闭定时扫描）</span>' +
-      '<input class="input" type="number" min="0" id="policy-interval" value="' +
-      Number(policy.full_scan_interval_hours == null ? 24 : policy.full_scan_interval_hours) +
+      '<label class="field"><span>定时扫描间隔（小时，0 表示关闭；留空 = 不下发，沿用终端本地配置）</span>' +
+      '<input class="input" type="number" min="0" id="policy-interval" placeholder="留空 = 不下发" value="' +
+      (policy.full_scan_interval_hours == null ? '' : Number(policy.full_scan_interval_hours)) +
       '"></label>' +
-      '<label class="field" style="flex-direction:row;align-items:center;gap:8px">' +
-      '<input type="checkbox" id="policy-startup"' +
-      (policy.scan_on_startup !== false ? ' checked' : '') +
-      '><span>客户端启动时立即执行一次对账扫描</span></label>' +
+      '<label class="field"><span>客户端启动时执行一次对账扫描</span>' +
+      '<select class="input" id="policy-startup">' +
+      '<option value=""' + (policy.scan_on_startup == null ? ' selected' : '') + '>不指定（沿用终端本地配置）</option>' +
+      '<option value="1"' + (policy.scan_on_startup === true ? ' selected' : '') + '>启用</option>' +
+      '<option value="0"' + (policy.scan_on_startup === false ? ' selected' : '') + '>禁用</option>' +
+      '</select></label>' +
       '</div></div>' +
       '<div class="row2">' +
       '<label class="field"><span>路径白名单（glob，每行一条，命中的文件不扫描也不上报）</span>' +
@@ -1150,12 +1251,18 @@
     var globsEl = $('#policy-allow-globs');
     var valuesEl = $('#policy-allow-values');
     if (rootsEl || intervalEl || startupEl || globsEl || valuesEl) {
-      var hours = Number(intervalEl ? intervalEl.value : 24);
-      if (isNaN(hours) || hours < 0) hours = 24;
+      // 留空 = 不下发该项，而不是「下发默认值」——否则会覆盖终端本地配置。
+      var rawHours = intervalEl ? String(intervalEl.value).trim() : '';
+      var hours = rawHours === '' ? null : Number(rawHours);
+      if (hours != null && (isNaN(hours) || hours < 0)) hours = null;
+      var startup = null;
+      if (startupEl && String(startupEl.value) !== '') {
+        startup = String(startupEl.value) === '1';
+      }
       return {
         scan_roots: splitLines(rootsEl),
-        full_scan_interval_hours: Math.floor(hours),
-        scan_on_startup: startupEl ? !!startupEl.checked : true,
+        full_scan_interval_hours: hours == null ? null : Math.floor(hours),
+        scan_on_startup: startup,
         allow_globs: splitLines(globsEl),
         allow_values: splitLines(valuesEl)
       };
@@ -1163,8 +1270,8 @@
     return {
       scan_roots: (policy.scan_roots || []).slice(),
       full_scan_interval_hours:
-        policy.full_scan_interval_hours == null ? 24 : policy.full_scan_interval_hours,
-      scan_on_startup: policy.scan_on_startup !== false,
+        policy.full_scan_interval_hours == null ? null : policy.full_scan_interval_hours,
+      scan_on_startup: policy.scan_on_startup == null ? null : !!policy.scan_on_startup,
       allow_globs: (policy.allow_globs || []).slice(),
       allow_values: (policy.allow_values || []).slice()
     };
@@ -1780,6 +1887,31 @@
             })
             .catch(showError);
         });
+        break;
+      }
+      // 展开/收起某个文件的全部命中明细。数据仍逐条保存，只是列表按文件聚合。
+      case 'toggle-event-hits': {
+        var hitsRow = actionEl.closest('tr');
+        var following = hitsRow ? hitsRow.nextElementSibling : null;
+        if (following && following.className && String(following.className).indexOf('hits-row') >= 0) {
+          following.parentNode.removeChild(following);
+          actionEl.textContent = '查看明细';
+          break;
+        }
+        var hitsAgent = actionEl.dataset.agent || '';
+        var hitsPath = actionEl.dataset.path || '';
+        api(
+          '/api/events/hits?agent_id=' +
+            encodeURIComponent(hitsAgent) +
+            '&path=' +
+            encodeURIComponent(hitsPath)
+        )
+          .then(function (data) {
+            if (!hitsRow) return;
+            hitsRow.insertAdjacentHTML('afterend', hitsRowHtml(data.items || []));
+            actionEl.textContent = '收起明细';
+          })
+          .catch(showError);
         break;
       }
       case 'whitelist-event': {

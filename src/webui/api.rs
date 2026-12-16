@@ -879,8 +879,16 @@ fn server_sync_now(ctx: &AppContext) -> Response {
     };
     match crate::sync::fetch_policy(&config) {
         Ok(Some(bundle)) => {
-            let _ = crate::sync::save_cached(&store, &bundle);
             let effective = crate::sync::apply_bundle(&config, &bundle);
+            // 与后台监控保持一致：规则编译不通过就不落缓存、不上报版本。
+            // 否则坏策略会被缓存下来，且服务端会显示「该终端已同步」。
+            if let Err(error) = crate::rules::RuleSet::build(&effective.rules) {
+                return error_response(
+                    400,
+                    format!("服务端下发的规则无法编译，已拒绝应用：{error:#}"),
+                );
+            }
+            let _ = crate::sync::save_cached(&store, &bundle);
             if let Ok(identity) = crate::identity::Identity::load_or_create(&store, &effective) {
                 let _ = crate::sync::report_revision(&config, &identity, bundle.revision);
             }

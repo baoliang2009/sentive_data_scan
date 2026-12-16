@@ -172,6 +172,21 @@ pub fn handle_agent(request: &Request, state: &AppState) -> (u16, &'static str, 
                 Err(error) => fail(error),
             }
         }
+        // 客户端拉取在服务端已登记的状态（供还原系统重启后防重传）。
+        ("GET", "/api/agent/state") => {
+            if !authorize_agent(&state.auth, request) {
+                return error_response(401, "Agent Token 无效");
+            }
+            let params = request.query_params();
+            let agent_id = params.get("agent_id").map(String::as_str).unwrap_or("");
+            if agent_id.trim().is_empty() {
+                return error_response(400, "缺少 agent_id");
+            }
+            match state.store.agent_reported_state(agent_id) {
+                Ok(items) => ok(json!({ "items": items })),
+                Err(error) => fail(error),
+            }
+        }
         // 客户端拉取待执行的远程指令（如删除敏感文件）。
         ("GET", "/api/agent/commands") => {
             if !authorize_agent(&state.auth, request) {
@@ -276,13 +291,32 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
 
         ("GET", "/api/events") => {
             let filter = filter_from_query(&request.query_params());
-            match state.store.events(&filter) {
-                Ok((events, total)) => ok(json!({
-                    "items": events,
+            // 按「终端 + 文件」聚合：一个文件即便命中上百处，列表也只有一行。
+            match state.store.event_groups(&filter) {
+                Ok((items, total, hits)) => ok(json!({
+                    "items": items,
                     "total": total,
+                    "hits_total": hits,
                     "limit": filter.limit.unwrap_or(100),
                     "offset": filter.offset.unwrap_or(0),
                 })),
+                Err(error) => fail(error),
+            }
+        }
+
+        // 单个文件的全部命中明细（列表行展开时调用）。
+        ("GET", "/api/events/hits") => {
+            let params = request.query_params();
+            let agent_id = params.get("agent_id").cloned().unwrap_or_default();
+            let path = params.get("path").cloned().unwrap_or_default();
+            if agent_id.trim().is_empty() || path.trim().is_empty() {
+                return error_response(400, "缺少 agent_id 或 path");
+            }
+            match state.store.event_hits(&agent_id, &path, 500) {
+                Ok(items) => {
+                    let total = items.len();
+                    ok(json!({ "items": items, "total": total }))
+                }
                 Err(error) => fail(error),
             }
         }

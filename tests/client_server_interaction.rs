@@ -823,3 +823,90 @@ fn tc_cs_10_remote_encrypt_and_server_decrypt_lifecycle() -> Result<()> {
     assert!(!events_after_dec[0].file_encrypted);
     Ok(())
 }
+
+#[test]
+fn tc_cs_11_restored_os_syncs_state_without_reuploading() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let srv_dir = dir.path().join("srv");
+    let cli_dir = dir.path().join("cli");
+    let scan_dir = dir.path().join("scan");
+    std::fs::create_dir_all(&srv_dir)?;
+    std::fs::create_dir_all(&cli_dir)?;
+    std::fs::create_dir_all(&scan_dir)?;
+
+    let existing_path = scan_dir.join("existing.txt");
+    std::fs::write(&existing_path, "员工身份证：11010519491231002X\n")?;
+
+    let server = InteractionServer::start(&srv_dir, "tok-restore-11", false, false)?;
+    let cfg = Arc::new(client_cfg(
+        &cli_dir,
+        &server,
+        "tok-restore-11",
+        vec![scan_dir.clone()],
+        true,
+    ));
+
+    // 1. 首次扫描并上报到服务端
+    let initial_agent_id = {
+        let store = Arc::new(Store::open(&cfg.database_path())?);
+        let identity = Identity::load_or_create(&store, &cfg)?;
+        let rules = data_sentinel::rules::RuleSet::build(&cfg.rules)?;
+        let scanner = Scanner::new(Arc::clone(&cfg), Arc::clone(&store), rules)?;
+        let summary = scanner.scan_roots(std::slice::from_ref(&scan_dir), false);
+        assert_eq!(summary.findings, 1);
+        scanner.flush_syslog();
+        identity.agent_id
+    };
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        server
+            .store
+            .events(&EventFilter::default())
+            .map(|(_, total)| total == 1)
+            .unwrap_or(false)
+    }));
+
+    // 2. 模拟操作系统自动还原：删除客户端本地 SQLite 数据库文件（及 WAL/SHM）
+    let db_path = cfg.database_path();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+
+    // 3. 重启后重新打开空库，验证 agent_id 稳定不变，且能从服务端拉取已上报状态
+    let restored_store = Arc::new(Store::open(&db_path)?);
+    let restored_identity = Identity::load_or_create(&restored_store, &cfg)?;
+    assert_eq!(
+        restored_identity.agent_id, initial_agent_id,
+        "系统还原清空本地库后同一机器的 agent_id 应保持一致"
+    );
+    assert_eq!(
+        sync::sync_state_from_server(&cfg, &restored_store, &restored_identity)?,
+        Some(1),
+        "应从服务端同步回 1 条历史已上报状态"
+    );
+    let canonical_existing = dunce::canonicalize(&existing_path)?;
+    assert!(
+        !restored_store
+            .reported_keys_for_path(&canonical_existing)?
+            .is_empty(),
+        "同步后本地 reported_events 应已记录 existing.txt"
+    );
+
+    // 4. 在不修改 existing.txt 的情况下新增第二个文件，再次扫描：
+    //    existing.txt 不会重复上报，仅新增文件 brand_new.txt 会被上传。
+    std::fs::write(scan_dir.join("brand_new.txt"), "手机号：13812345678\n")?;
+    let rules = data_sentinel::rules::RuleSet::build(&cfg.rules)?;
+    let scanner = Scanner::new(Arc::clone(&cfg), Arc::clone(&restored_store), rules)?;
+    let rescan = scanner.scan_roots(&[scan_dir], false);
+    assert_eq!(rescan.files_scanned, 2);
+    scanner.flush_syslog();
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        server
+            .store
+            .events(&EventFilter::default())
+            .map(|(_, total)| total == 2)
+            .unwrap_or(false)
+    }));
+    Ok(())
+}

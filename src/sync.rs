@@ -170,6 +170,53 @@ pub fn fetch_commands(config: &Config, identity: &Identity) -> Result<Vec<Remote
     Ok(resp.items)
 }
 
+#[derive(Debug, Deserialize)]
+struct AgentStateResp {
+    #[serde(default)]
+    items: Vec<crate::server::store::AgentReportedItem>,
+}
+
+/// 从服务端拉取该终端已上报的文件状态并写入本地 `reported_events` 表。
+///
+/// 用于操作系统自动还原（清空本地数据库）重启后，避免客户端重新上传历史已上报的敏感文件。
+/// 未配置服务端地址时返回 `Ok(None)`。
+pub fn sync_state_from_server(
+    config: &Config,
+    store: &Store,
+    identity: &Identity,
+) -> Result<Option<usize>> {
+    let Some(base_url) = resolve_server_url(config) else {
+        return Ok(None);
+    };
+    let token = config.server.agent_token.trim();
+    let path = format!(
+        "/api/agent/state?agent_id={}",
+        percent_encode(&identity.agent_id)
+    );
+    let (status, body) = http_request(
+        "GET",
+        &base_url,
+        &path,
+        token,
+        None,
+        config.server.insecure_tls,
+    )?;
+    if status == 401 {
+        bail!("同步服务端终端状态鉴权失败（401），请检查 [server] agent_token");
+    }
+    if !(200..300).contains(&status) {
+        bail!("同步服务端终端状态失败：HTTP {status}");
+    }
+    let resp: AgentStateResp = serde_json::from_slice(&body).context("解析终端状态 JSON 失败")?;
+    let batch: Vec<(String, String, String)> = resp
+        .items
+        .into_iter()
+        .map(|item| (item.path, item.rule_id, item.match_hash))
+        .collect();
+    let synced = store.mark_reported_batch(&batch, &base_url)?;
+    Ok(Some(synced))
+}
+
 /// 回传远程指令执行结果。
 pub fn ack_command(
     config: &Config,

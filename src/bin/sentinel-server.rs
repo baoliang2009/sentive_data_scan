@@ -112,7 +112,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             println!("{}", auth::hash_password(&password));
             Ok(())
         }
-        Command::ResetPassword { username, password } => reset_password(cli.config, &username, password),
+        Command::ResetPassword { username, password } => {
+            reset_password(cli.config, &username, password)
+        }
         Command::AgentToken => {
             let (config, _path) = ServerConfig::load(cli.config.as_deref())?;
             if config.auth.agent_token.trim().is_empty() {

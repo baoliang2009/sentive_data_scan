@@ -29,6 +29,32 @@ use crate::model::{Finding, Severity};
 /// 超出后截断 MSG 而不是静默丢弃整条记录。
 const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 
+/// 批量报文的 JSON 体积上限（留出 RFC 5424 头部的余量）。
+///
+/// 超过就按体积切分成多条报文：截断会破坏 JSON，导致服务端整批解析失败。
+const MAX_BATCH_BODY_BYTES: usize = 6 * 1024;
+
+/// 按估算体积把命中切成若干片，保证单片报文不超过 [`MAX_MESSAGE_BYTES`]。
+fn split_by_size(findings: &[Finding], limit: usize) -> Vec<&[Finding]> {
+    let mut chunks: Vec<&[Finding]> = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0usize;
+    for (index, finding) in findings.iter().enumerate() {
+        // 固定字段约 320B，加上三个变长字段的粗略体积。
+        let size = 320 + finding.rule_name.len() + finding.masked.len() + finding.snippet.len();
+        if index > start && bytes + size > limit {
+            chunks.push(&findings[start..index]);
+            start = index;
+            bytes = 0;
+        }
+        bytes += size;
+    }
+    if start < findings.len() {
+        chunks.push(&findings[start..]);
+    }
+    chunks
+}
+
 /// RFC 5424 里 DataSentinel 使用的私有 enterprise ID（示例区间）。
 const SD_ID: &str = "datasentinel@32473";
 
@@ -209,40 +235,53 @@ impl SyslogSender {
         (sent, failed)
     }
 
-    /// 发送一批命中，并返回每条成功发送的 `(rule_id, match_hash)` 及目标地址，供上层持久化去重记录。
+    /// 发送一个文件的全部命中，并返回成功发送的 `(rule_id, match_hash)` 供上层记账。
+    ///
+    /// **一个文件只发一条报文**：报文带 `findings` 数组，服务端按数组逐条入库。
+    /// 这样含上百个手机号的文件不会产生上百个 UDP 包；只有报文超过 8 KiB 时
+    /// 才按体积切成几片（避免被截断成非法 JSON）。
     pub fn send_findings_tracked(
         &self,
         path: &Path,
         findings: &[Finding],
     ) -> (usize, usize, TrackedAck) {
+        if findings.is_empty() {
+            return (0, 0, None);
+        }
         let Some(target) = self.resolve_target() else {
             return (0, findings.len(), None);
         };
-        let mut sent = 0usize;
-        let mut failed = 0usize;
-        let mut acked = Vec::new();
         let timeout = Duration::from_millis(self.config.timeout_ms.max(200));
         let mut transport = match self.transport.lock() {
             Ok(transport) => transport,
             Err(poisoned) => poisoned.into_inner(),
         };
-        for finding in findings {
-            let message = self.format_message(path, finding);
+        let mut sent = 0usize;
+        let mut failed = 0usize;
+        let mut warned = false;
+        let mut acked: Vec<(String, String)> = Vec::new();
+        for chunk in split_by_size(findings, MAX_BATCH_BODY_BYTES) {
+            let message = self.format_batch_message(path, chunk);
             match self.send_one(&mut transport, &target, message.as_bytes(), timeout) {
                 Ok(()) => {
-                    sent += 1;
-                    acked.push((finding.rule_id.clone(), finding.match_hash.clone()));
+                    sent += chunk.len();
+                    acked.extend(
+                        chunk
+                            .iter()
+                            .map(|finding| (finding.rule_id.clone(), finding.match_hash.clone())),
+                    );
                 }
                 Err(error) => {
-                    failed += 1;
+                    failed += chunk.len();
                     // 同一批里只需要提示一次，避免刷屏。
-                    if failed == 1 {
+                    if !warned {
                         tracing::warn!(
                             server = %target.server,
                             protocol = %target.protocol,
                             error = %error,
                             "syslog 外发失败"
                         );
+                        warned = true;
                     }
                 }
             }
@@ -353,7 +392,8 @@ impl SyslogSender {
         }
     }
 
-    fn format_message(&self, path: &Path, finding: &Finding) -> String {
+    /// 单条命中的 JSON 载荷（顶层字段）。批量报文与单条报文共用。
+    fn finding_payload(&self, path: &Path, finding: &Finding) -> serde_json::Value {
         // 默认脱敏；只有显式要求且检测层确实保留了原文时才发原文。
         let value = if self.config.send_raw {
             finding.raw.as_deref().unwrap_or(&finding.masked)
@@ -387,7 +427,36 @@ impl SyslogSender {
         if self.config.include_snippet {
             payload["snippet"] = json!(finding.snippet);
         }
-        self.wrap(finding.severity, &finding.rule_id, &payload.to_string())
+        payload
+    }
+
+    /// 把一个文件的全部命中打包成一条报文。
+    ///
+    /// 顶层字段仍是最高危那条，兼容只解析单条字段的 rsyslog/SIEM 采集；
+    /// 额外带 `findings` 数组，服务端按数组逐条入库。
+    fn format_batch_message(&self, path: &Path, findings: &[Finding]) -> String {
+        let representative = findings
+            .iter()
+            .max_by(|left, right| {
+                // 级别优先；同级取行号最靠前的，保证同样的输入总是同一条代表行。
+                left.severity
+                    .cmp(&right.severity)
+                    .then_with(|| right.line.cmp(&left.line))
+            })
+            .expect("批次非空");
+        let items: Vec<serde_json::Value> = findings
+            .iter()
+            .map(|finding| self.finding_payload(path, finding))
+            .collect();
+        let mut payload = self.finding_payload(path, representative);
+        payload["event"] = json!("findings");
+        payload["findings"] = json!(items);
+        let severity = findings
+            .iter()
+            .map(|finding| finding.severity)
+            .max()
+            .unwrap_or(Severity::Medium);
+        self.wrap(severity, &representative.rule_id, &payload.to_string())
     }
 
     /// 组装一条「终端在线」心跳报文。
@@ -965,7 +1034,7 @@ mod tests {
     #[test]
     fn rfc5424_header_is_well_formed() {
         let sender = SyslogSender::from_config(&config()).unwrap();
-        let message = sender.format_message(Path::new("/tmp/a.txt"), &finding());
+        let message = sender.format_batch_message(Path::new("/tmp/a.txt"), &[finding()]);
         // <PRI>1 TIMESTAMP HOST APP PROCID MSGID SD MSG
         assert!(message.starts_with("<35>1 "), "{message}");
         assert!(message.contains("[datasentinel@32473 event=\"cn_id_card\""));
@@ -976,18 +1045,42 @@ mod tests {
         assert!(!message.contains('\n'));
     }
 
+    /// 回归：同一文件的多个命中必须打包进**一条**报文，
+    /// 顶层保留最高危那条以兼容只读单条字段的采集器。
+    #[test]
+    fn multiple_hits_are_packed_into_one_message() {
+        let sender = SyslogSender::from_config(&config()).unwrap();
+        let mut id_card = finding();
+        id_card.rule_id = "cn_id_card".to_string();
+        let mut mobile = finding();
+        mobile.rule_id = "cn_mobile".to_string();
+        mobile.severity = Severity::Medium;
+
+        let message = sender.format_batch_message(Path::new("/tmp/a.txt"), &[id_card, mobile]);
+        assert!(!message.contains('\n'), "报文必须单行");
+        let start = message.find('{').expect("报文应含 JSON 载荷");
+        let payload: serde_json::Value =
+            serde_json::from_str(&message[start..]).expect("载荷应是合法 JSON");
+        assert_eq!(payload["event"], "findings");
+        assert_eq!(payload["rule_id"], "cn_id_card", "顶层应是最高危那条");
+        let items = payload["findings"].as_array().expect("应带 findings 数组");
+        assert_eq!(items.len(), 2, "两条命中应在同一报文里");
+    }
+
     #[test]
     fn raw_is_never_sent_unless_requested() {
         let sender = SyslogSender::from_config(&config()).unwrap();
         let mut item = finding();
         item.raw = Some("11010519491231002X".to_string());
-        let message = sender.format_message(Path::new("/tmp/a.txt"), &item);
+        let message =
+            sender.format_batch_message(Path::new("/tmp/a.txt"), std::slice::from_ref(&item));
         assert!(!message.contains("11010519491231002X"));
 
         let mut raw_config = config();
         raw_config.send_raw = true;
         let raw_sender = SyslogSender::from_config(&raw_config).unwrap();
-        let message = raw_sender.format_message(Path::new("/tmp/a.txt"), &item);
+        let message =
+            raw_sender.format_batch_message(Path::new("/tmp/a.txt"), std::slice::from_ref(&item));
         assert!(message.contains("11010519491231002X"));
     }
 

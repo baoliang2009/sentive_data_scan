@@ -203,8 +203,8 @@ fn tc_func_01_policy_publish_sync_and_revision_tracking() -> Result<()> {
     });
     let policy = AgentPolicy {
         scan_roots: vec![scan_dir.to_string_lossy().into_owned()],
-        full_scan_interval_hours: 12,
-        scan_on_startup: true,
+        full_scan_interval_hours: Some(12),
+        scan_on_startup: Some(true),
         allow_globs: vec!["**/ignored/**".to_string()],
         allow_values: vec!["INNER-SEC-000000".to_string()],
     };
@@ -272,8 +272,8 @@ fn tc_func_02_end_to_end_scan_mask_syslog_and_server_ingest() -> Result<()> {
 
     let summary = scanner.scan_roots(&[scan_dir], false);
     assert_eq!(
-        summary.findings, 2,
-        "文本与 docx 应各自汇总为 1 条敏感数据记录（共 2 条）"
+        summary.findings, 3,
+        "customer.txt 的手机号与身份证应各记一条，docx 的手机号再记一条"
     );
     scanner.flush_syslog();
 
@@ -282,7 +282,7 @@ fn tc_func_02_end_to_end_scan_mask_syslog_and_server_ingest() -> Result<()> {
             .store
             .events(&EventFilter::default())
             .unwrap_or_default();
-        total == 2 && events.len() == 2
+        total == 3 && events.len() == 3
     });
     assert!(ok, "服务端应在 5 秒内接收并入库 syslog 上报告警");
 
@@ -690,8 +690,8 @@ fn tc_err_03_offline_server_falls_back_to_cached_policy() -> Result<()> {
         rules: RulesConfig::default(),
         policy: AgentPolicy {
             scan_roots: vec!["~/Desktop".to_string()],
-            full_scan_interval_hours: 6,
-            scan_on_startup: true,
+            full_scan_interval_hours: Some(6),
+            scan_on_startup: Some(true),
             allow_globs: vec![],
             allow_values: vec![],
         },
@@ -847,8 +847,8 @@ fn tc_err_07_publish_rules_preserves_policy_on_empty_override() -> Result<()> {
 
     let initial_policy = AgentPolicy {
         scan_roots: vec!["~/Documents".to_string()],
-        full_scan_interval_hours: 12,
-        scan_on_startup: true,
+        full_scan_interval_hours: Some(12),
+        scan_on_startup: Some(true),
         allow_globs: vec!["*.bak".to_string()],
         allow_values: vec![],
     };
