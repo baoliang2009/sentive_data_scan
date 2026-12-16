@@ -929,3 +929,93 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet> {
 fn normalized(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::RuleSet;
+    use std::io::Write;
+
+    fn base_config(db_path: PathBuf) -> Config {
+        let mut cfg = Config::default();
+        cfg.scan.threads = 1;
+        cfg.scan.full_scan_interval_hours = 0;
+        cfg.scan.use_default_excludes = false;
+        cfg.scan.exclude_globs.clear();
+        cfg.scan.exclude_extensions.clear();
+        cfg.storage.database = db_path;
+        cfg.notify.enabled = false;
+        cfg.syslog.enabled = false;
+        cfg
+    }
+
+    #[test]
+    fn scan_size_and_extension_and_glob_limits_take_effect() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("docs");
+        std::fs::create_dir_all(root.join("ignored_dir"))?;
+
+        // 1. 刚好 <= 1 MiB 应扫描；超过 1 MiB (+1B) 应被大小上限跳过
+        let secret = "身份证：11010519491231002X\n".as_bytes();
+        let exact_1mb = root.join("exact_1mb.txt");
+        {
+            let mut f = std::fs::File::create(&exact_1mb)?;
+            f.write_all(secret)?;
+            f.write_all(&vec![b' '; 1024 * 1024 - secret.len()])?;
+        }
+        let over_1mb = root.join("over_1mb.txt");
+        {
+            let mut f = std::fs::File::create(&over_1mb)?;
+            f.write_all(secret)?;
+            f.write_all(&vec![b' '; 1024 * 1024 - secret.len() + 1])?;
+        }
+
+        // 2. 扩展名与 glob 与隐藏文件限制
+        std::fs::write(root.join("excluded.LOG"), secret)?;
+        std::fs::write(root.join("ignored_dir/inside.txt"), secret)?;
+        std::fs::write(root.join(".hidden.txt"), secret)?;
+
+        let mut cfg = base_config(dir.path().join("s1.db"));
+        cfg.scan.max_file_size_mb = 1;
+        cfg.scan.exclude_extensions = vec![".log".to_string()];
+        cfg.scan.exclude_globs = vec!["**/ignored_dir/**".to_string()];
+        cfg.scan.skip_hidden = true;
+
+        let store = Arc::new(Store::open(&cfg.database_path())?);
+        let rules = RuleSet::build(&cfg.rules)?;
+        let scanner = Scanner::new(Arc::new(cfg), Arc::clone(&store), rules)?;
+        let summary = scanner.scan_roots(std::slice::from_ref(&root), false);
+
+        assert_eq!(summary.files_scanned, 1, "仅 exact_1mb.txt 应进入扫描");
+        assert_eq!(summary.findings, 1);
+        assert_eq!(summary.files_skipped, 1, "over_1mb.txt 应因大小超限被跳过");
+        assert_eq!(
+            summary.files_excluded, 3,
+            "excluded.LOG、.hidden.txt、ignored_dir/inside.txt 应被排除"
+        );
+
+        let findings = store.recent_findings(None, 20, true)?;
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].path.ends_with("exact_1mb.txt"));
+
+        // 3. 验证 include_extensions 白名单与 office_documents = false
+        let mut cfg2 = base_config(dir.path().join("s2.db"));
+        cfg2.scan.include_extensions = vec!["md".to_string(), "docx".to_string()];
+        cfg2.scan.office_documents = false;
+
+        std::fs::write(root.join("keep.md"), secret)?;
+        std::fs::write(root.join("skip.txt"), secret)?;
+        std::fs::write(root.join("skip.docx"), b"PK\x03\x04dummy")?;
+
+        let store2 = Arc::new(Store::open(&cfg2.database_path())?);
+        let rules2 = RuleSet::build(&cfg2.rules)?;
+        let scanner2 = Scanner::new(Arc::new(cfg2), Arc::clone(&store2), rules2)?;
+        let summary2 = scanner2.scan_roots(std::slice::from_ref(&root), false);
+
+        assert_eq!(summary2.findings, 1, "仅 keep.md 应命中");
+        let findings2 = store2.recent_findings(None, 20, true)?;
+        assert_eq!(findings2.len(), 1);
+        assert!(findings2[0].path.ends_with("keep.md"));
+        Ok(())
+    }
+}

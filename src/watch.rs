@@ -28,6 +28,21 @@ const EVENT_QUEUE_CAPACITY: usize = 8192;
 /// 一个刷新周期内看到机器上线/离线，又不会给 syslog 链路带来明显流量。
 const HEARTBEAT_INTERVAL_SECS: u64 = 300;
 
+/// 启动同步服务端配置/状态的首次宽限期（15 秒）。
+const STARTUP_FIRST_GRACE: Duration = Duration::from_secs(15);
+/// 首次 15 秒未拉取到服务端配置后的重试间隔（1 分钟）。
+const STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+/// 启动等待服务端连接的最大超时时间（5 分钟）；超时后不进行本次启动扫描。
+const STARTUP_MAX_WAIT: Duration = Duration::from_secs(300);
+
+fn startup_sync_interval(elapsed: Duration, base_interval: Duration) -> Duration {
+    if elapsed < STARTUP_FIRST_GRACE {
+        base_interval
+    } else {
+        STARTUP_RETRY_INTERVAL
+    }
+}
+
 pub fn run(config: Arc<Config>, scanner: Arc<Scanner>, notifier: Notifier) -> Result<()> {
     run_with_config_path(config, scanner, notifier, None)
 }
@@ -158,8 +173,10 @@ fn run_loop(
     let mut last_config_mtime = file_mtime(config_path.as_ref());
     let store = Arc::clone(&scanner.store);
     let mut current_bundle = crate::sync::load_cached(&store);
+    let mut policy_synced_from_server = false;
     match crate::sync::fetch_policy(&base_config) {
         Ok(Some(bundle)) => {
+            policy_synced_from_server = true;
             // 先校验新策略能否在当前客户端编译/应用，成功后才覆盖本地缓存；
             // 否则一个当前版本不认识的坏版本会把上一版可用缓存冲掉。
             let candidate = crate::sync::apply_bundle(&base_config, &bundle);
@@ -266,11 +283,13 @@ fn run_loop(
     let full_scan_running = Arc::new(AtomicBool::new(false));
     let want_startup_scan =
         (active_config.scan.scan_on_startup || scanner.rules_changed()) && !scan_roots.is_empty();
-    // 若开启了服务端同步但启动时网络尚未就绪导致状态拉取失败，暂缓启动扫描（最多等 15 秒），
-    // 防止还原系统刚开机时因未拉回历史状态而把全盘旧文件重新上传一遍。
-    let mut pending_startup_scan =
-        want_startup_scan && !state_synced_from_server && base_config.server.enabled;
-    let startup_scan_deadline = Instant::now() + Duration::from_secs(15);
+    // 若开启了服务端同步但启动时未拉取到服务端配置/状态：
+    // 首次等待 15 秒；15 秒仍未拉取到则改为每 1 分钟尝试一次；
+    // 最大等待 5 分钟，若 5 分钟仍未连接到服务端则跳过本次启动扫描。
+    let startup_at = Instant::now();
+    let mut pending_startup_scan = want_startup_scan
+        && base_config.server.enabled
+        && !(policy_synced_from_server && state_synced_from_server);
     if want_startup_scan && !pending_startup_scan {
         if scanner.rules_changed() {
             tracing::info!("检测规则已变化，强制执行一次全量对账");
@@ -283,7 +302,9 @@ fn run_loop(
             Arc::clone(&full_scan_running),
         );
     } else if pending_startup_scan {
-        tracing::info!("等待服务端状态同步后再执行启动扫描（防止系统还原后重复上传）");
+        tracing::info!(
+            "尚未拉取到服务端配置，暂缓启动扫描（首次等待 15 秒，之后每 1 分钟重试，最长 5 分钟）"
+        );
     } else if scan_roots.is_empty() {
         tracing::info!("当前未配置扫描目录，等待服务端下发策略");
     }
@@ -328,19 +349,23 @@ fn run_loop(
         - Duration::from_secs((jitter_secs / 7) % cmd_interval.as_secs().clamp(1, 10));
 
     while running.load(Ordering::SeqCst) {
-        if pending_startup_scan
-            && (state_synced_from_server || Instant::now() >= startup_scan_deadline)
-        {
-            pending_startup_scan = false;
-            if !scan_roots.is_empty() {
-                tracing::info!("开始启动对账扫描（后台线程）");
-                spawn_background_scan(
-                    Arc::clone(&scanner),
-                    scan_roots.clone(),
-                    "启动扫描",
-                    Arc::clone(&full_scan_running),
-                );
+        if pending_startup_scan {
+            if policy_synced_from_server && state_synced_from_server {
+                pending_startup_scan = false;
+                if !scan_roots.is_empty() {
+                    tracing::info!("已从服务端拉取配置与状态，开始启动对账扫描（后台线程）");
+                    spawn_background_scan(
+                        Arc::clone(&scanner),
+                        scan_roots.clone(),
+                        "启动扫描",
+                        Arc::clone(&full_scan_running),
+                    );
+                    last_full_scan = Instant::now();
+                }
+            } else if startup_at.elapsed() >= STARTUP_MAX_WAIT {
+                pending_startup_scan = false;
                 last_full_scan = Instant::now();
+                tracing::warn!("超过 5 分钟未连接到服务端，跳过本次启动扫描");
             }
         }
         if let Some((receiver, dropped)) = receiver.as_ref() {
@@ -468,7 +493,13 @@ fn run_loop(
         }
 
         // 定期向服务端拉取统一策略（扫描路径、定时周期、白名单与规则），变化时热更新。
-        if last_sync.elapsed() >= sync_interval {
+        // 启动阶段若首次 15 秒内未连上服务端，则改为每 1 分钟重试一次。
+        let effective_sync_interval = if pending_startup_scan {
+            startup_sync_interval(startup_at.elapsed(), sync_interval)
+        } else {
+            sync_interval
+        };
+        if last_sync.elapsed() >= effective_sync_interval {
             last_sync = Instant::now();
             if !state_synced_from_server {
                 if let Ok(identity) =
@@ -483,6 +514,7 @@ fn run_loop(
             }
             match crate::sync::fetch_policy(&base_config) {
                 Ok(Some(bundle)) if current_bundle.as_ref() != Some(&bundle) => {
+                    policy_synced_from_server = true;
                     tracing::info!(revision = bundle.revision, "收到服务端新策略，正在热更新");
                     let merged = Arc::new(crate::sync::apply_bundle(&base_config, &bundle));
                     match crate::rules::RuleSet::build(&merged.rules).and_then(|rules| {
@@ -515,6 +547,9 @@ fn run_loop(
                                 );
                             }
                             current_bundle = Some(bundle);
+                            if state_synced_from_server {
+                                pending_startup_scan = false;
+                            }
                             if !scan_roots.is_empty() {
                                 spawn_background_scan(
                                     Arc::clone(&scanner),
@@ -530,7 +565,10 @@ fn run_loop(
                         }
                     }
                 }
-                Ok(_) => {}
+                Ok(Some(_)) => {
+                    policy_synced_from_server = true;
+                }
+                Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(error = %error, "拉取服务端策略失败");
                 }
@@ -763,4 +801,25 @@ fn log_summary(summary: &crate::model::ScanSummary, label: &str) {
         elapsed = %format_duration(summary.duration),
         "扫描完成"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_sync_interval_backs_off_after_15_seconds() {
+        let base = Duration::from_secs(10);
+        assert_eq!(startup_sync_interval(Duration::from_secs(0), base), base);
+        assert_eq!(startup_sync_interval(Duration::from_secs(14), base), base);
+        assert_eq!(
+            startup_sync_interval(Duration::from_secs(15), base),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            startup_sync_interval(Duration::from_secs(120), base),
+            Duration::from_secs(60)
+        );
+        assert_eq!(STARTUP_MAX_WAIT, Duration::from_secs(300));
+    }
 }
