@@ -216,33 +216,24 @@ pub fn run(config_path: Option<PathBuf>) -> Result<()> {
         tracing::warn!(error = %error, "无法将监听套接字设为非阻塞，退出信号可能延迟生效");
     }
 
+    let http_pool = crate::util::ThreadPool::new("sentinel-server-http", 64, 2048);
+
     while !state.stopped.load(std::sync::atomic::Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _addr)) => {
                 let _ = stream.set_nonblocking(false);
-                let Some(slot) = CONNECTION_LIMITER.try_acquire() else {
-                    // 已建立的控制台连接：回 503 比直接 RST 更友好。
-                    crate::server::http::reject_overloaded(stream);
-                    continue;
-                };
                 let state = Arc::clone(&state);
                 let tls = tls.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("sentinel-server-conn".into())
-                    .spawn(move || {
-                        let _slot = slot;
-                        match tls {
-                            Some(tls) => http::handle_tls_connection(stream, state, tls),
-                            None => http::handle_connection(stream, state),
-                        }
-                    });
-                if let Err(error) = spawned {
-                    tracing::warn!(error = %error, "无法创建控制台连接线程");
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+                if !http_pool.try_execute(move || match tls {
+                    Some(tls) => http::handle_tls_connection(stream, state, tls),
+                    None => http::handle_connection(stream, state),
+                }) {
+                    // 仅在队列满 2048 时才拒绝新连接；正常并发由 64 个工作线程快速消费。
+                    tracing::warn!("HTTP 线程池队列已满，已拒绝新连接");
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(error) => {
                 tracing::debug!(error = %error, "接受连接失败");
@@ -256,10 +247,6 @@ pub fn run(config_path: Option<PathBuf>) -> Result<()> {
 
 /// 保留的规则版本数量：足够覆盖回滚窗口，又不会让 `rule_sets` 无限增长。
 const RETAIN_RULE_REVISIONS: usize = 50;
-
-/// 控制台并发连接上限：每连接一个线程，不设上限会被连接风暴打穿。
-static CONNECTION_LIMITER: crate::util::ConnectionLimiter =
-    crate::util::ConnectionLimiter::new(256);
 
 /// 按配置注册 mDNS 广播，失败只告警——发现是便利功能，不能阻断服务启动。
 fn start_advertiser(config: &ServerConfig) -> Option<crate::mdns::Advertiser> {

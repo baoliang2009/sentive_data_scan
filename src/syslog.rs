@@ -550,17 +550,25 @@ impl SyslogSender {
         };
         let timeout = Duration::from_millis(self.config.timeout_ms.max(200));
         let message = self.heartbeat_message();
-        let mut transport = match self.transport.lock() {
-            Ok(transport) => transport,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match self.send_one(&mut transport, &target, message.as_bytes(), timeout) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::debug!(error = %error, "syslog 心跳发送失败");
-                false
+        let ok = {
+            let mut transport = match self.transport.lock() {
+                Ok(transport) => transport,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match self.send_one(&mut transport, &target, message.as_bytes(), timeout) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::debug!(error = %error, "syslog 心跳发送失败");
+                    false
+                }
             }
+        };
+        if !ok && self.config.uses_mdns() {
+            let mdns_timeout =
+                Duration::from_millis(self.config.mdns_timeout_ms.clamp(500, 30_000));
+            crate::mdns::global_resolver(&self.config.mdns_service, mdns_timeout).invalidate();
         }
+        ok
     }
 
     /// 组装 RFC 5424 报文。

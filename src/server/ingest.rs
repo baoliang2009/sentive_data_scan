@@ -9,14 +9,14 @@
 
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::config::ServerConfig;
-use super::store::{IncomingBatch, IncomingFinding, ServerStore};
+use super::store::{IncomingBatch, IncomingFinding, IngestJobItem, ServerStore};
 use super::webhook::WebhookDispatcher;
 
 /// 接收统计，供控制台展示。
@@ -220,19 +220,29 @@ pub fn spawn_with_webhook(
     let max_bytes = config.ingest.max_message_bytes.clamp(512, 1024 * 1024);
     let allow = Arc::new(config.ingest.allow_cidrs.clone());
 
-    for protocol in protocols {
+    let (tx, rx) = mpsc::sync_channel::<IngestJobItem>(16_384);
+    {
         let store = Arc::clone(&store);
+        let stats = Arc::clone(&stats);
+        let webhook = webhook.clone();
+        std::thread::Builder::new()
+            .name("sentinel-ingest-writer".into())
+            .spawn(move || run_batch_writer(rx, &store, &stats, &webhook))
+            .context("无法启动 syslog 批量落盘线程")?;
+    }
+
+    for protocol in protocols {
+        let tx = tx.clone();
         let stats = Arc::clone(&stats);
         let bind = bind.clone();
         let allow = Arc::clone(&allow);
-        let webhook = webhook.clone();
         let name = format!("sentinel-ingest-{protocol}");
         std::thread::Builder::new()
             .name(name)
             .spawn(move || {
                 let result = match protocol {
-                    "udp" => run_udp(&bind, max_bytes, &allow, &store, &stats, &webhook),
-                    _ => run_tcp(&bind, max_bytes, &allow, &store, &stats, &webhook),
+                    "udp" => run_udp(&bind, max_bytes, &allow, &tx, &stats),
+                    _ => run_tcp(&bind, max_bytes, &allow, &tx, &stats),
                 };
                 if let Err(error) = result {
                     tracing::error!(protocol, error = %format!("{error:#}"), "syslog 接收器退出");
@@ -243,17 +253,74 @@ pub fn spawn_with_webhook(
     Ok(stats)
 }
 
-/// 接收器并发连接上限：每个 TCP 连接一个线程，不设上限会被连接风暴打穿。
+fn run_batch_writer(
+    rx: mpsc::Receiver<IngestJobItem>,
+    store: &Arc<ServerStore>,
+    stats: &Arc<IngestStats>,
+    webhook: &Option<Arc<WebhookDispatcher>>,
+) {
+    const MAX_BATCH: usize = 256;
+    const BATCH_WINDOW: Duration = Duration::from_millis(25);
+
+    while let Ok(first) = rx.recv() {
+        let mut batch = Vec::with_capacity(MAX_BATCH);
+        batch.push(first);
+        let deadline = Instant::now() + BATCH_WINDOW;
+        while batch.len() < MAX_BATCH {
+            let Some(remain) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(remain) {
+                Ok(item) => batch.push(item),
+                Err(_) => break,
+            }
+        }
+        // 非阻塞再排空当前已就绪但未超上限的积压，进一步减少事务数。
+        while batch.len() < MAX_BATCH {
+            match rx.try_recv() {
+                Ok(item) => batch.push(item),
+                Err(_) => break,
+            }
+        }
+
+        let results = store.ingest_jobs(&batch);
+        for (item, res) in batch.into_iter().zip(results) {
+            match (item, res) {
+                (IngestJobItem::Batch { batch, .. }, Ok(inserted)) => {
+                    stats.accepted.fetch_add(1, Ordering::Relaxed);
+                    stats.events.fetch_add(inserted as u64, Ordering::Relaxed);
+                    if inserted > 0 {
+                        if let Some(dispatcher) = webhook {
+                            dispatcher.notify_batch(&batch);
+                        }
+                    }
+                }
+                (IngestJobItem::Heartbeat { .. }, Ok(_)) => {
+                    stats.heartbeats.fetch_add(1, Ordering::Relaxed);
+                }
+                (IngestJobItem::Batch { .. }, Err(error)) => {
+                    stats.rejected.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(error = %format!("{error:#}"), "写入告警失败");
+                }
+                (IngestJobItem::Heartbeat { .. }, Err(error)) => {
+                    stats.rejected.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(error = %format!("{error:#}"), "写入终端心跳失败");
+                }
+            }
+        }
+    }
+}
+
+/// 接收器并发连接上限：支持大规模终端长连接，同时防止无限线程增长。
 static CONNECTION_LIMITER: crate::util::ConnectionLimiter =
-    crate::util::ConnectionLimiter::new(256);
+    crate::util::ConnectionLimiter::new(2048);
 
 fn run_udp(
     bind: &str,
     max_bytes: usize,
     allow: &[String],
-    store: &Arc<ServerStore>,
+    tx: &mpsc::SyncSender<IngestJobItem>,
     stats: &Arc<IngestStats>,
-    webhook: &Option<Arc<WebhookDispatcher>>,
 ) -> Result<()> {
     let socket = UdpSocket::bind(bind)
         .with_context(|| format!("无法监听 UDP {bind}（514 端口需要 root）"))?;
@@ -269,7 +336,7 @@ fn run_udp(
                     continue;
                 }
                 let message = String::from_utf8_lossy(&buffer[..len]);
-                handle_line(&message, peer, store, stats, webhook);
+                handle_line(&message, peer, tx, stats);
             }
             Err(error) => {
                 tracing::debug!(error = %error, "UDP 接收失败");
@@ -284,9 +351,8 @@ fn run_tcp(
     bind: &str,
     max_bytes: usize,
     allow: &[String],
-    store: &Arc<ServerStore>,
+    tx: &mpsc::SyncSender<IngestJobItem>,
     stats: &Arc<IngestStats>,
-    webhook: &Option<Arc<WebhookDispatcher>>,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind)
         .with_context(|| format!("无法监听 TCP {bind}（514 端口需要 root）"))?;
@@ -318,9 +384,8 @@ fn run_tcp(
             drop(stream);
             continue;
         };
-        let store = Arc::clone(store);
+        let tx = tx.clone();
         let stats = Arc::clone(stats);
-        let webhook = webhook.clone();
         let spawned = std::thread::Builder::new()
             .name("sentinel-ingest-conn".into())
             .spawn(move || {
@@ -336,13 +401,7 @@ fn run_tcp(
                         Ok(_) => {
                             stats.packets.fetch_add(1, Ordering::Relaxed);
                             let line = String::from_utf8_lossy(&line_bytes);
-                            handle_line(
-                                line.trim_end_matches(['\r', '\n']),
-                                peer,
-                                &store,
-                                &stats,
-                                &webhook,
-                            );
+                            handle_line(line.trim_end_matches(['\r', '\n']), peer, &tx, &stats);
                         }
                         Err(error) => {
                             tracing::debug!(error = %error, "TCP 读取失败，关闭连接");
@@ -362,9 +421,8 @@ fn run_tcp(
 fn handle_line(
     message: &str,
     peer: SocketAddr,
-    store: &Arc<ServerStore>,
+    tx: &mpsc::SyncSender<IngestJobItem>,
     stats: &Arc<IngestStats>,
-    webhook: &Option<Arc<WebhookDispatcher>>,
 ) {
     match parse_message(message) {
         Ok(Payload::Findings(batch)) => {
@@ -372,40 +430,30 @@ fn handle_line(
             if batch.findings.is_empty() {
                 return;
             }
-            match store.ingest(&batch, &peer.ip().to_string()) {
-                Ok(inserted) => {
-                    stats.accepted.fetch_add(1, Ordering::Relaxed);
-                    stats.events.fetch_add(inserted as u64, Ordering::Relaxed);
-                    if inserted > 0 {
-                        if let Some(dispatcher) = webhook {
-                            dispatcher.notify_batch(&batch);
-                        }
-                    }
-                }
-                Err(error) => {
-                    stats.rejected.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(error = %format!("{error:#}"), "写入告警失败");
-                }
+            if tx
+                .try_send(IngestJobItem::Batch {
+                    batch,
+                    remote_addr: peer.ip().to_string(),
+                })
+                .is_err()
+            {
+                stats.rejected.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!("syslog 入库队列已满，丢弃一批告警");
             }
         }
         Ok(Payload::Heartbeat(heartbeat)) => {
-            // 心跳只刷新在线状态，不产生告警；失败也单独计数，
-            // 免得把「终端登记失败」和「报文格式错误」混为一谈。
-            match store.touch_agent(
-                &heartbeat.agent_id,
-                &heartbeat.hostname,
-                &heartbeat.username,
-                &heartbeat.platform,
-                &heartbeat.version,
-                &peer.ip().to_string(),
-            ) {
-                Ok(()) => {
-                    stats.heartbeats.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(error) => {
-                    stats.rejected.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(error = %format!("{error:#}"), "写入终端心跳失败");
-                }
+            if tx
+                .try_send(IngestJobItem::Heartbeat {
+                    agent_id: heartbeat.agent_id,
+                    hostname: heartbeat.hostname,
+                    username: heartbeat.username,
+                    platform: heartbeat.platform,
+                    version: heartbeat.version,
+                    remote_addr: peer.ip().to_string(),
+                })
+                .is_err()
+            {
+                stats.rejected.fetch_add(1, Ordering::Relaxed);
             }
         }
         Ok(Payload::Ignored) => {

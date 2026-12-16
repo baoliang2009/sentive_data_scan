@@ -1100,17 +1100,26 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn build_tls_config(insecure: bool) -> Result<ClientConfig> {
+    static INSECURE_CFG: std::sync::OnceLock<ClientConfig> = std::sync::OnceLock::new();
+    static SECURE_CFG: std::sync::OnceLock<ClientConfig> = std::sync::OnceLock::new();
     if insecure {
-        let config = ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify))
-            .with_no_client_auth();
-        return Ok(config);
+        return Ok(INSECURE_CFG
+            .get_or_init(|| {
+                ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(NoVerify))
+                    .with_no_client_auth()
+            })
+            .clone());
     }
-    let roots = cached_root_store();
-    Ok(ClientConfig::builder()
-        .with_root_certificates(roots.clone())
-        .with_no_client_auth())
+    Ok(SECURE_CFG
+        .get_or_init(|| {
+            let roots = cached_root_store();
+            ClientConfig::builder()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth()
+        })
+        .clone())
 }
 
 fn cached_root_store() -> &'static rustls::RootCertStore {

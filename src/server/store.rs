@@ -4,11 +4,12 @@
 //! 客户端保存的是本机台账，两者 schema 不共享，避免升级互相牵连。
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ensure_private_dir;
@@ -78,6 +79,7 @@ CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
 CREATE INDEX IF NOT EXISTS idx_events_severity ON events(severity);
 -- 上报去重走这条索引：同一终端同一文件的同一处命中只累加次数。
 CREATE INDEX IF NOT EXISTS idx_events_dedupe ON events(agent_id, path, rule_id, match_hash);
+CREATE INDEX IF NOT EXISTS idx_events_agent_deleted_path ON events(agent_id, file_deleted, path);
 -- 数据库层兜底：未删除的同一处命中只能有一行。用部分索引而不是普通唯一索引，
 -- 因为文件被标记删除后，同路径重新出现必须能再插入一行。
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_live_unique
@@ -457,8 +459,61 @@ pub struct EventFilter {
     pub offset: Option<usize>,
 }
 
+/// 批量入库队列项：由 `ingest` 模块攒批投递进同一 SQLite 写事务，避免高并发下逐条刷盘阻塞。
+pub enum IngestJobItem {
+    Batch {
+        batch: IncomingBatch,
+        remote_addr: String,
+    },
+    Heartbeat {
+        agent_id: String,
+        hostname: String,
+        username: String,
+        platform: String,
+        version: String,
+        remote_addr: String,
+    },
+}
+
+enum ReadConnInner<'a> {
+    Pooled {
+        conn: Option<Connection>,
+        pool: &'a Mutex<Vec<Connection>>,
+    },
+    WriteLock(MutexGuard<'a, Connection>),
+}
+
+pub(crate) struct ReadConnGuard<'a>(ReadConnInner<'a>);
+
+impl Deref for ReadConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            ReadConnInner::Pooled { conn, .. } => conn.as_ref().expect("只读连接有效"),
+            ReadConnInner::WriteLock(guard) => guard,
+        }
+    }
+}
+
+impl Drop for ReadConnGuard<'_> {
+    fn drop(&mut self) {
+        if let ReadConnInner::Pooled { conn, pool } = &mut self.0 {
+            if let Some(c) = conn.take() {
+                if let Ok(mut guard) = pool.lock() {
+                    if guard.len() < 16 {
+                        guard.push(c);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct ServerStore {
+    db_path: PathBuf,
     conn: Mutex<Connection>,
+    read_pool: Mutex<Vec<Connection>>,
 }
 
 impl ServerStore {
@@ -503,7 +558,9 @@ impl ServerStore {
         conn.execute_batch(EVENTS_INDEXES)
             .with_context(|| format!("重建服务端索引失败 {}", path.display()))?;
         Ok(Self {
+            db_path: path.to_path_buf(),
             conn: Mutex::new(conn),
+            read_pool: Mutex::new(Vec::with_capacity(16)),
         })
     }
 
@@ -513,172 +570,99 @@ impl ServerStore {
             .map_err(|_| anyhow::anyhow!("服务端数据库连接锁已中毒"))
     }
 
+    /// 获取只读连接（WAL 模式下可与写事务并发执行，不争抢全局写锁）。
+    pub(crate) fn read_conn(&self) -> Result<ReadConnGuard<'_>> {
+        if let Ok(mut pool) = self.read_pool.lock() {
+            if let Some(conn) = pool.pop() {
+                return Ok(ReadConnGuard(ReadConnInner::Pooled {
+                    conn: Some(conn),
+                    pool: &self.read_pool,
+                }));
+            }
+        }
+        if let Ok(conn) =
+            Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        {
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
+            let _ = conn.pragma_update(None, "query_only", "ON");
+            return Ok(ReadConnGuard(ReadConnInner::Pooled {
+                conn: Some(conn),
+                pool: &self.read_pool,
+            }));
+        }
+        Ok(ReadConnGuard(ReadConnInner::WriteLock(self.conn()?)))
+    }
+
     /// 记录/更新一台终端，并写入其告警。
     ///
     /// 整体在一个 `IMMEDIATE` 事务里完成：多个客户端并发上报时，
     /// 先拿写锁可以让 busy_timeout 串行化，而不是读到旧快照后升级失败。
     pub fn ingest(&self, batch: &IncomingBatch, remote_addr: &str) -> Result<usize> {
-        let now = crate::util::now_ts();
-        let agent_id = if batch.agent_id.trim().is_empty() {
-            // 老版本客户端可能只填 hostname；用主机名兜底成稳定 ID。
-            format!(
-                "legacy-{}",
-                crate::util::sha256_hex_str(batch.hostname.trim())
-            )
-        } else {
-            batch.agent_id.trim().to_string()
-        };
-        let hostname = if batch.hostname.trim().is_empty() {
-            "unknown".to_string()
-        } else {
-            batch.hostname.trim().to_string()
-        };
-        let username = batch.username.trim().to_string();
-
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = ingest_in_tx(&tx, batch, remote_addr, crate::util::now_ts())?;
+        tx.commit()?;
+        Ok(inserted)
+    }
 
-        tx.execute(
-            "INSERT INTO agents(id, hostname, username, platform, version, first_seen, last_seen, rule_revision, remote_addr)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)
-             ON CONFLICT(id) DO UPDATE SET
-                hostname = excluded.hostname,
-                -- 空值不覆盖已有信息：老版本客户端不带这些字段，
-                -- 不能让它们把心跳登记好的用户名/平台/版本清空。
-                username = CASE WHEN excluded.username = '' THEN agents.username ELSE excluded.username END,
-                platform = CASE WHEN excluded.platform = '' THEN agents.platform ELSE excluded.platform END,
-                version = CASE WHEN excluded.version = '' THEN agents.version ELSE excluded.version END,
-                last_seen = excluded.last_seen,
-                rule_revision = MAX(agents.rule_revision, excluded.rule_revision),
-                remote_addr = excluded.remote_addr",
-            params![
-                agent_id,
-                hostname,
-                username,
-                batch.platform.trim(),
-                batch.version.trim(),
-                now,
-                batch.rule_revision.max(0),
-                remote_addr,
-            ],
-        )?;
-
-        // 去重维度是「同一终端 + 同一文件 + 同一规则 + 同一处命中」：
-        // 重复上报只累加 occurrence_count，不同规则/不同值各自成行。
-        //
-        // 老逻辑有两处收敛会丢数据：
-        // 1. 同批次内按 path 只留最高危一条 → 同一文件的多种敏感类型只剩 1 条；
-        // 2. 跨批次只要该 path 已有未删除事件就整条跳过 → 后来出现的
-        //    critical 命中（例如私钥）也会被静默丢弃。
-        let mut inserted = 0usize;
-        {
-            let mut update_stmt = tx.prepare(
-                "UPDATE events
-                    SET last_seen_at = ?1,
-                        occurrence_count = occurrence_count + 1,
-                        rule_name = ?2,
-                        category = ?3,
-                        severity = ?4,
-                        masked = ?5,
-                        matched = ?6,
-                        snippet = ?7,
-                        line = ?8,
-                        column_no = ?9,
-                        event_time = ?10,
-                        hostname = ?11,
-                        username = ?12,
-                        file_name = ?13,
-                        file_encrypted = 0
-                  WHERE id = (
-                        SELECT id FROM events
-                         WHERE agent_id = ?14 AND path = ?15 AND rule_id = ?16
-                           AND match_hash = ?17 AND file_deleted = 0
-                         ORDER BY id DESC LIMIT 1
-                  )",
-            )?;
-            let mut insert_stmt = tx.prepare(
-                "INSERT OR IGNORE INTO events(
-                    agent_id, hostname, username, rule_id, rule_name, category, severity,
-                    masked, matched, file_name, path, line, column_no, snippet, match_hash,
-                    event_time, received_at, last_seen_at, occurrence_count
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, 1)",
-            )?;
-            for finding in &batch.findings {
-                let severity = finding
-                    .severity
-                    .trim()
-                    .parse::<Severity>()
-                    .unwrap_or(Severity::Medium);
-                let masked = finding.masked.trim();
-                let matched = if finding.matched.trim().is_empty() {
-                    masked
-                } else {
-                    finding.matched.trim()
-                };
-                let path = finding.path.trim();
-                let file_name = extract_file_name(&finding.file_name, path);
-                // match_hash 缺失时用内容摘要兜底，保证去重仍然有效。
-                let match_hash = if finding.match_hash.trim().is_empty() {
-                    crate::util::sha256_hex_str(&format!("{}|{}|{}", finding.rule_id, masked, path))
-                } else {
-                    finding.match_hash.trim().to_string()
-                };
-                let line = finding.line.max(0);
-                let column = finding.column.max(0);
-                let event_time = finding.time.trim();
-
-                // 空路径无法安全定位，直接新增，不参与「同文件去重」。
-                let updated = if path.is_empty() {
-                    0
-                } else {
-                    update_stmt.execute(params![
-                        now,
-                        finding.rule_name.trim(),
-                        finding.category.trim(),
-                        severity.as_str(),
-                        masked,
-                        matched,
-                        finding.snippet.trim(),
-                        line,
-                        column,
-                        event_time,
-                        hostname,
-                        username,
-                        file_name,
-                        agent_id,
-                        path,
-                        finding.rule_id.trim(),
-                        match_hash,
-                    ])?
-                };
-                if updated > 0 {
-                    continue;
+    /// 批量处理多条来自不同客户端的上报与心跳，在单个 SQLite 事务内提交。
+    pub fn ingest_jobs(&self, items: &[IngestJobItem]) -> Vec<Result<usize>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut conn = match self.conn() {
+            Ok(c) => c,
+            Err(error) => {
+                let msg = format!("{error:#}");
+                return (0..items.len())
+                    .map(|_| Err(anyhow::anyhow!("{msg}")))
+                    .collect();
+            }
+        };
+        let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(error) => {
+                let msg = format!("开启批量写入事务失败: {error}");
+                return (0..items.len())
+                    .map(|_| Err(anyhow::anyhow!("{msg}")))
+                    .collect();
+            }
+        };
+        let now = crate::util::now_ts();
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            let res = match item {
+                IngestJobItem::Batch { batch, remote_addr } => {
+                    ingest_in_tx(&tx, batch, remote_addr, now)
                 }
-                // 并发下可能撞上「未删除唯一索引」，IGNORE 后返回 0，不计入新增。
-                let changed = insert_stmt.execute(params![
+                IngestJobItem::Heartbeat {
                     agent_id,
                     hostname,
                     username,
-                    finding.rule_id.trim(),
-                    finding.rule_name.trim(),
-                    finding.category.trim(),
-                    severity.as_str(),
-                    masked,
-                    matched,
-                    file_name,
-                    path,
-                    line,
-                    column,
-                    finding.snippet.trim(),
-                    match_hash,
-                    event_time,
+                    platform,
+                    version,
+                    remote_addr,
+                } => touch_agent_in_tx(
+                    &tx,
+                    agent_id,
+                    hostname,
+                    username,
+                    platform,
+                    version,
+                    remote_addr,
                     now,
-                ])?;
-                inserted += changed;
-            }
+                )
+                .map(|()| 0),
+            };
+            results.push(res);
         }
-        tx.commit()?;
-        Ok(inserted)
+        if let Err(error) = tx.commit() {
+            let msg = format!("提交批量写入事务失败: {error}");
+            return (0..items.len())
+                .map(|_| Err(anyhow::anyhow!("{msg}")))
+                .collect();
+        }
+        results
     }
 
     // ------------------------------------------------------------- agents --
@@ -697,46 +681,24 @@ impl ServerStore {
         version: &str,
         remote_addr: &str,
     ) -> Result<()> {
-        let now = crate::util::now_ts();
-        // 与 ingest 保持同一套兜底规则，避免同一台机器出现两条记录。
-        let agent_id = if agent_id.trim().is_empty() {
-            format!("legacy-{}", crate::util::sha256_hex_str(hostname.trim()))
-        } else {
-            agent_id.trim().to_string()
-        };
-        let hostname = if hostname.trim().is_empty() {
-            "unknown".to_string()
-        } else {
-            hostname.trim().to_string()
-        };
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO agents(id, hostname, username, platform, version, first_seen, last_seen, rule_revision, remote_addr)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6, 0, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-                hostname = excluded.hostname,
-                username = CASE WHEN excluded.username = '' THEN agents.username ELSE excluded.username END,
-                platform = CASE WHEN excluded.platform = '' THEN agents.platform ELSE excluded.platform END,
-                version = CASE WHEN excluded.version = '' THEN agents.version ELSE excluded.version END,
-                last_seen = excluded.last_seen,
-                remote_addr = excluded.remote_addr",
-            params![
-                agent_id,
-                hostname,
-                username.trim(),
-                platform.trim(),
-                version.trim(),
-                now,
-                remote_addr,
-            ],
+        touch_agent_in_tx(
+            &tx,
+            agent_id,
+            hostname,
+            username,
+            platform,
+            version,
+            remote_addr,
+            crate::util::now_ts(),
         )?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn agents(&self) -> Result<Vec<Agent>> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, hostname, username, platform, version, first_seen, last_seen, rule_revision, remote_addr
              FROM agents ORDER BY last_seen DESC",
@@ -959,7 +921,7 @@ impl ServerStore {
 
     /// 某个终端上某个文件的全部命中总数（不受 limit 截断，供前端提示）。
     pub fn event_hits_count(&self, agent_id: &str, path: &str) -> Result<usize> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let count: i64 = conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM events
@@ -973,7 +935,7 @@ impl ServerStore {
 
     /// 总体概览：事件数、按级别分布、按类型分布、Agent 数。
     pub fn overview(&self) -> Result<serde_json::Value> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let events: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
         // 列表按文件聚合，概览也要给出文件数，否则「N 条告警」与列表行数对不上。
         let files: i64 = conn.query_row(
@@ -1051,7 +1013,7 @@ impl ServerStore {
 
     /// 按用户聚合：一个用户（终端使用者）一行的总览。
     pub fn user_summaries(&self) -> Result<Vec<UserSummary>> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         // 用户维度 = username 非空则按 username，否则回落到 hostname。
         let mut stmt = conn.prepare(
             "SELECT
@@ -1129,7 +1091,7 @@ impl ServerStore {
 
     /// 供筛选下拉框使用：出现过的类型、级别、主机、用户。
     pub fn facets(&self) -> Result<serde_json::Value> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let collect = |sql: &str| -> Result<Vec<String>> {
             let mut stmt = conn.prepare(sql)?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -1417,35 +1379,40 @@ impl ServerStore {
 
     /// 客户端拉取属于本机的待执行指令。
     pub fn pending_commands_for_agent(&self, agent_id: &str) -> Result<Vec<AgentCommand>> {
-        let conn = self.conn()?;
         let now = crate::util::now_ts();
         // 认领后超过 CLAIM_RETRY_SECS 仍未回执，才允许重新下发：
         // 客户端每 10 秒轮询一次，没有认领标记时一条大文件加密指令会被
         // 重复拉取、重复执行。
         let retry_before = now - CLAIM_RETRY_SECS;
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, action, target_path, payload, status, message, created_at, updated_at
-             FROM agent_commands
-             WHERE agent_id = ?1 AND status = 'pending'
-               AND (claimed_at = 0 OR claimed_at < ?2)
-               AND (expires_at = 0 OR expires_at > ?3)
-             ORDER BY id ASC LIMIT 50",
-        )?;
-        let rows = stmt.query_map(params![agent_id.trim(), retry_before, now], |row| {
-            Ok(AgentCommand {
-                id: row.get(0)?,
-                agent_id: row.get(1)?,
-                action: row.get(2)?,
-                target_path: row.get(3)?,
-                payload: row.get(4)?,
-                status: row.get(5)?,
-                message: row.get(6)?,
-                created_at: row.get(7)?,
-                updated_at: row.get(8)?,
-            })
-        })?;
-        let commands = rows.collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
+        let commands = {
+            let conn = self.read_conn()?;
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, action, target_path, payload, status, message, created_at, updated_at
+                 FROM agent_commands
+                 WHERE agent_id = ?1 AND status = 'pending'
+                   AND (claimed_at = 0 OR claimed_at < ?2)
+                   AND (expires_at = 0 OR expires_at > ?3)
+                 ORDER BY id ASC LIMIT 50",
+            )?;
+            let rows = stmt.query_map(params![agent_id.trim(), retry_before, now], |row| {
+                Ok(AgentCommand {
+                    id: row.get(0)?,
+                    agent_id: row.get(1)?,
+                    action: row.get(2)?,
+                    target_path: row.get(3)?,
+                    payload: row.get(4)?,
+                    status: row.get(5)?,
+                    message: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if commands.is_empty() {
+            return Ok(commands);
+        }
+        let conn = self.conn()?;
         for command in &commands {
             conn.execute(
                 "UPDATE agent_commands SET claimed_at = ?1 WHERE id = ?2",
@@ -1821,6 +1788,199 @@ fn map_event(row: &Row<'_>) -> rusqlite::Result<ServerEvent> {
         occurrence_count: row.get::<_, i64>(19).unwrap_or(1).max(1) as u64,
         hits_truncated: false,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn touch_agent_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+    hostname: &str,
+    username: &str,
+    platform: &str,
+    version: &str,
+    remote_addr: &str,
+    now: i64,
+) -> Result<()> {
+    let agent_id = if agent_id.trim().is_empty() {
+        format!("legacy-{}", crate::util::sha256_hex_str(hostname.trim()))
+    } else {
+        agent_id.trim().to_string()
+    };
+    let hostname = if hostname.trim().is_empty() {
+        "unknown".to_string()
+    } else {
+        hostname.trim().to_string()
+    };
+    tx.execute(
+        "INSERT INTO agents(id, hostname, username, platform, version, first_seen, last_seen, rule_revision, remote_addr)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6, 0, ?7)
+         ON CONFLICT(id) DO UPDATE SET
+            hostname = excluded.hostname,
+            username = CASE WHEN excluded.username = '' THEN agents.username ELSE excluded.username END,
+            platform = CASE WHEN excluded.platform = '' THEN agents.platform ELSE excluded.platform END,
+            version = CASE WHEN excluded.version = '' THEN agents.version ELSE excluded.version END,
+            last_seen = excluded.last_seen,
+            remote_addr = excluded.remote_addr",
+        params![
+            agent_id,
+            hostname,
+            username.trim(),
+            platform.trim(),
+            version.trim(),
+            now,
+            remote_addr,
+        ],
+    )?;
+    Ok(())
+}
+
+fn ingest_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    batch: &IncomingBatch,
+    remote_addr: &str,
+    now: i64,
+) -> Result<usize> {
+    let agent_id = if batch.agent_id.trim().is_empty() {
+        format!(
+            "legacy-{}",
+            crate::util::sha256_hex_str(batch.hostname.trim())
+        )
+    } else {
+        batch.agent_id.trim().to_string()
+    };
+    let hostname = if batch.hostname.trim().is_empty() {
+        "unknown".to_string()
+    } else {
+        batch.hostname.trim().to_string()
+    };
+    let username = batch.username.trim().to_string();
+
+    tx.execute(
+        "INSERT INTO agents(id, hostname, username, platform, version, first_seen, last_seen, rule_revision, remote_addr)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            hostname = excluded.hostname,
+            username = CASE WHEN excluded.username = '' THEN agents.username ELSE excluded.username END,
+            platform = CASE WHEN excluded.platform = '' THEN agents.platform ELSE excluded.platform END,
+            version = CASE WHEN excluded.version = '' THEN agents.version ELSE excluded.version END,
+            last_seen = excluded.last_seen,
+            rule_revision = MAX(agents.rule_revision, excluded.rule_revision),
+            remote_addr = excluded.remote_addr",
+        params![
+            agent_id,
+            hostname,
+            username,
+            batch.platform.trim(),
+            batch.version.trim(),
+            now,
+            batch.rule_revision.max(0),
+            remote_addr,
+        ],
+    )?;
+
+    let mut inserted = 0usize;
+    let mut update_stmt = tx.prepare_cached(
+        "UPDATE events
+            SET last_seen_at = ?1,
+                occurrence_count = occurrence_count + 1,
+                rule_name = ?2,
+                category = ?3,
+                severity = ?4,
+                masked = ?5,
+                matched = ?6,
+                snippet = ?7,
+                line = ?8,
+                column_no = ?9,
+                event_time = ?10,
+                hostname = ?11,
+                username = ?12,
+                file_name = ?13,
+                file_encrypted = 0
+          WHERE id = (
+                SELECT id FROM events
+                 WHERE agent_id = ?14 AND path = ?15 AND rule_id = ?16
+                   AND match_hash = ?17 AND file_deleted = 0
+                 ORDER BY id DESC LIMIT 1
+          )",
+    )?;
+    let mut insert_stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO events(
+            agent_id, hostname, username, rule_id, rule_name, category, severity,
+            masked, matched, file_name, path, line, column_no, snippet, match_hash,
+            event_time, received_at, last_seen_at, occurrence_count
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, 1)",
+    )?;
+    for finding in &batch.findings {
+        let severity = finding
+            .severity
+            .trim()
+            .parse::<Severity>()
+            .unwrap_or(Severity::Medium);
+        let masked = finding.masked.trim();
+        let matched = if finding.matched.trim().is_empty() {
+            masked
+        } else {
+            finding.matched.trim()
+        };
+        let path = finding.path.trim();
+        let file_name = extract_file_name(&finding.file_name, path);
+        let match_hash = if finding.match_hash.trim().is_empty() {
+            crate::util::sha256_hex_str(&format!("{}|{}|{}", finding.rule_id, masked, path))
+        } else {
+            finding.match_hash.trim().to_string()
+        };
+        let line = finding.line.max(0);
+        let column = finding.column.max(0);
+        let event_time = finding.time.trim();
+
+        let updated = if path.is_empty() {
+            0
+        } else {
+            update_stmt.execute(params![
+                now,
+                finding.rule_name.trim(),
+                finding.category.trim(),
+                severity.as_str(),
+                masked,
+                matched,
+                finding.snippet.trim(),
+                line,
+                column,
+                event_time,
+                hostname,
+                username,
+                file_name,
+                agent_id,
+                path,
+                finding.rule_id.trim(),
+                match_hash,
+            ])?
+        };
+        if updated > 0 {
+            continue;
+        }
+        let changed = insert_stmt.execute(params![
+            agent_id,
+            hostname,
+            username,
+            finding.rule_id.trim(),
+            finding.rule_name.trim(),
+            finding.category.trim(),
+            severity.as_str(),
+            masked,
+            matched,
+            file_name,
+            path,
+            line,
+            column,
+            finding.snippet.trim(),
+            match_hash,
+            event_time,
+            now,
+        ])?;
+        inserted += changed;
+    }
+    Ok(inserted)
 }
 
 fn insert_command_tx(

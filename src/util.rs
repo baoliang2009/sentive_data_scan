@@ -387,6 +387,44 @@ pub fn format_duration(duration: std::time::Duration) -> String {
     }
 }
 
+/// 固定大小 + 有界队列的轻量线程池：避免高并发短连接下频繁创建 OS 线程或线程爆炸。
+pub struct ThreadPool {
+    tx: std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send + 'static>>,
+}
+
+impl ThreadPool {
+    pub fn new(name_prefix: &str, workers: usize, queue_cap: usize) -> Self {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send + 'static>>(queue_cap.max(1));
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for idx in 0..workers.max(1) {
+            let rx = std::sync::Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("{name_prefix}-{idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let Ok(guard) = rx.lock() else {
+                            break;
+                        };
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(task) => task(),
+                        Err(_) => break,
+                    }
+                });
+        }
+        Self { tx }
+    }
+
+    pub fn try_execute<F>(&self, task: F) -> bool
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.tx.try_send(Box::new(task)).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

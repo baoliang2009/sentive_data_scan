@@ -494,8 +494,9 @@ impl Scanner {
         // peak memory stays bounded even with many scan threads.
         // Office 文档也必须串行：解压后体积由文件内容决定，一个小压缩包就能
         // 膨胀到几十 MiB，按“压缩后大小”判断会放过这类内存放大。
-        let heavyweight = size > 8 * 1024 * 1024
-            || crate::detect::is_office_extension(&crate::detect::file_extension(path));
+        let ext = crate::detect::file_extension(path);
+        let heavyweight =
+            size > 8 * 1024 * 1024 || ext == "pdf" || crate::detect::is_office_extension(&ext);
         let _large_file_guard = if heavyweight {
             self.large_file_lock.lock().ok()
         } else {

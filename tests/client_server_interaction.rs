@@ -910,3 +910,100 @@ fn tc_cs_11_restored_os_syncs_state_without_reuploading() -> Result<()> {
     }));
     Ok(())
 }
+
+#[test]
+fn tc_cs_12_2000_clients_concurrent_syslog_ingest_and_http_poll() -> Result<()> {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir()?;
+    let srv_dir = dir.path().join("srv");
+    std::fs::create_dir_all(&srv_dir)?;
+
+    let server = Arc::new(InteractionServer::start(
+        &srv_dir,
+        "tok-2000-12",
+        false,
+        false,
+    )?);
+    let syslog_addr = server.ingest_addr.clone();
+    let http_addr = server.http_addr.clone();
+
+    // 40 个并发线程 × 50 个不同 agent_id = 2000 个客户端同时上报 + 并发轮询指令。
+    let workers = 40usize;
+    let per_worker = 50usize;
+    let mut handles = Vec::with_capacity(workers);
+    let ok_http = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    for w in 0..workers {
+        let s_addr = syslog_addr.clone();
+        let h_addr = http_addr.clone();
+        let ok_http = Arc::clone(&ok_http);
+        handles.push(std::thread::spawn(move || -> Result<()> {
+            let mut tcp = std::net::TcpStream::connect(&s_addr)?;
+            tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
+            for j in 0..per_worker {
+                let id = w * per_worker + j;
+                let payload = serde_json::json!({
+                    "event": "finding",
+                    "agent_id": format!("scale-agent-{id:04}"),
+                    "hostname": format!("host-{id:04}"),
+                    "username": "user",
+                    "platform": "linux-x86_64",
+                    "version": "0.3.2",
+                    "rule_id": "cn_mobile",
+                    "rule_name": "手机号",
+                    "category": "contact",
+                    "severity": "medium",
+                    "file_name": "a.txt",
+                    "path": format!("/data/file_{id}.txt"),
+                    "line": 1,
+                    "column": 1,
+                    "masked": "138****5678",
+                    "match_hash": format!("mh-{id}"),
+                    "snippet": "138****5678",
+                    "time": "2026-12-16T00:00:00Z"
+                });
+                let line = format!("<13>1 2026-12-16T00:00:00Z host sentinel 1 - - {payload}\n");
+                tcp.write_all(line.as_bytes())?;
+
+                // 每批抽样并发打 HTTP 指令轮询（共 2000 次跨线程分散或全部轮询）。
+                let mut stream = std::net::TcpStream::connect(&h_addr)?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let req = format!(
+                    "GET /api/agent/commands?agent_id=scale-agent-{id:04} HTTP/1.1\r\nHost: {h_addr}\r\nAuthorization: Bearer tok-2000-12\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes())?;
+                let mut resp = String::new();
+                use std::io::Read as _;
+                let _ = stream.read_to_string(&mut resp);
+                if resp.starts_with("HTTP/1.1 200") {
+                    ok_http.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("worker join")?;
+    }
+
+    assert_eq!(
+        ok_http.load(std::sync::atomic::Ordering::Relaxed),
+        workers * per_worker,
+        "2000 次并发 HTTP 轮询应全部成功返回 200"
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            server
+                .store
+                .events(&EventFilter::default())
+                .map(|(_, total)| total == (workers * per_worker) as u64)
+                .unwrap_or(false)
+        }),
+        "2000 个客户端上报的敏感记录应全部异步攒批入库"
+    );
+    assert_eq!(server.store.agents()?.len(), workers * per_worker);
+    Ok(())
+}

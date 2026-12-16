@@ -264,7 +264,14 @@ fn run_loop(
         };
 
     let full_scan_running = Arc::new(AtomicBool::new(false));
-    if (active_config.scan.scan_on_startup || scanner.rules_changed()) && !scan_roots.is_empty() {
+    let want_startup_scan =
+        (active_config.scan.scan_on_startup || scanner.rules_changed()) && !scan_roots.is_empty();
+    // 若开启了服务端同步但启动时网络尚未就绪导致状态拉取失败，暂缓启动扫描（最多等 15 秒），
+    // 防止还原系统刚开机时因未拉回历史状态而把全盘旧文件重新上传一遍。
+    let mut pending_startup_scan =
+        want_startup_scan && !state_synced_from_server && base_config.server.enabled;
+    let startup_scan_deadline = Instant::now() + Duration::from_secs(15);
+    if want_startup_scan && !pending_startup_scan {
         if scanner.rules_changed() {
             tracing::info!("检测规则已变化，强制执行一次全量对账");
         }
@@ -275,6 +282,8 @@ fn run_loop(
             "启动扫描",
             Arc::clone(&full_scan_running),
         );
+    } else if pending_startup_scan {
+        tracing::info!("等待服务端状态同步后再执行启动扫描（防止系统还原后重复上传）");
     } else if scan_roots.is_empty() {
         tracing::info!("当前未配置扫描目录，等待服务端下发策略");
     }
@@ -302,13 +311,38 @@ fn run_loop(
     let mut last_full_scan = Instant::now();
     let mut last_drop_log = Instant::now();
     let mut last_log_prune = Instant::now();
-    // 心跳：构造 Scanner 时已发过一次，这里负责长期保活。
-    let mut last_heartbeat = Instant::now();
-    let mut last_sync = Instant::now();
-    let mut last_cmd_poll = Instant::now();
+    // 基于 agent_id 错开初始相位（Jitter），避免大量终端同时开机导致服务端周期性并发尖峰。
+    let jitter_secs = crate::identity::Identity::load_or_create(&store, &active_config)
+        .map(|id| {
+            id.agent_id
+                .bytes()
+                .fold(0u64, |acc, b| acc.wrapping_add(b as u64))
+        })
+        .unwrap_or(0);
     let heartbeat_interval = Duration::from_secs(HEARTBEAT_INTERVAL_SECS);
+    let mut last_heartbeat =
+        Instant::now() - Duration::from_secs(jitter_secs % (HEARTBEAT_INTERVAL_SECS / 2).max(1));
+    let mut last_sync =
+        Instant::now() - Duration::from_secs(jitter_secs % sync_interval.as_secs().clamp(1, 10));
+    let mut last_cmd_poll = Instant::now()
+        - Duration::from_secs((jitter_secs / 7) % cmd_interval.as_secs().clamp(1, 10));
 
     while running.load(Ordering::SeqCst) {
+        if pending_startup_scan
+            && (state_synced_from_server || Instant::now() >= startup_scan_deadline)
+        {
+            pending_startup_scan = false;
+            if !scan_roots.is_empty() {
+                tracing::info!("开始启动对账扫描（后台线程）");
+                spawn_background_scan(
+                    Arc::clone(&scanner),
+                    scan_roots.clone(),
+                    "启动扫描",
+                    Arc::clone(&full_scan_running),
+                );
+                last_full_scan = Instant::now();
+            }
+        }
         if let Some((receiver, dropped)) = receiver.as_ref() {
             match receiver.recv_timeout(Duration::from_millis(200)) {
                 Ok(Ok(event)) => {
