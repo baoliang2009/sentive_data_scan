@@ -361,6 +361,7 @@
       var agentPayload = results[2] || {};
       var allEvents = eventPayload.items || [];
       var recentEvents = allEvents.slice(0, 6);
+      state.overviewEvents = recentEvents;
       var agents = agentPayload.items || [];
       var agent = agents[0] || null;
       state.overview = data;
@@ -390,45 +391,53 @@
         '<span class="vd-count-num vd-count-num--ok">运行中</span></span>' +
         '</div></section>';
 
-      /* 左下：待处理告警 */
+      /* 左下：待处理告警（支持点击下钻） */
       var highCount = Number(sev.high || 0) + Number(sev.critical || 0);
       var pendingCard =
         '<section class="vd-card">' +
         '<div class="vd-approve">' +
-        '<span class="vd-approve__icon" style="background-image:url(/static/img/vdc/locked.svg)"></span>' +
-        '<span class="vd-approve__text"><span class="vd-count-title">待处理告警</span>' +
+        '<span class="vd-approve__icon vd-drillable" data-action="drill-events" title="点击查看全部告警" style="background-image:url(/static/img/vdc/locked.svg)"></span>' +
+        '<span class="vd-approve__text vd-drillable" data-action="drill-events" title="点击查看全部告警"><span class="vd-count-title">待处理告警</span>' +
         '<span class="vd-count-num vd-count-num--dark">' + num(data.events) + '</span></span>' +
         '<span class="vd-approve__sort">' +
-        '<span class="vd-sort-item vd-sort-item--critical"><span>高危告警</span><b>' + num(highCount) + '</b></span>' +
-        '<span class="vd-sort-item vd-sort-item--alarm"><span>中危告警</span><b>' + num(sev.medium || 0) + '</b></span>' +
+        '<span class="vd-sort-item vd-sort-item--critical vd-drillable" data-action="drill-events" data-severity="high" title="筛选高危告警"><span>高危告警</span><b>' + num(highCount) + '</b></span>' +
+        '<span class="vd-sort-item vd-sort-item--alarm vd-drillable" data-action="drill-events" data-severity="medium" title="筛选中危告警"><span>中危告警</span><b>' + num(sev.medium || 0) + '</b></span>' +
         '</span></div></section>';
 
       /* 中间：接入状态 */
-      var serviceOk = agents.length > 0;
+      var onlineCount = agents.filter(isAgentOnline).length;
+      var offlineCount = Math.max(0, agents.length - onlineCount);
+      var serviceOk = onlineCount > 0;
       var licenseCard =
         '<section class="vd-card vd-card--middle">' +
         '<div class="vd-license">' +
         '<span class="vd-license__icon" style="background-image:url(/static/img/vdc/license.svg)"></span>' +
         '<span class="vd-license__text"><span class="vd-count-title">接入状态</span>' +
-        '<span class="vd-count-num ' + (serviceOk ? 'vd-count-num--ok' : 'vd-count-num--gray') + '">' + (serviceOk ? '正常' : '待接入') + '</span></span>' +
+        '<span class="vd-count-num ' + (serviceOk ? 'vd-count-num--ok' : 'vd-count-num--gray') + '">' + (agents.length ? (serviceOk ? '在线 ' + onlineCount : '全部离线') : '待接入') + '</span></span>' +
         '<div class="vd-license__list">' +
-        '<div class="vd-license__item"><span>接入终端：</span><b>' + num(data.agents) + '</b></div>' +
+        '<div class="vd-license__item vd-drillable" data-action="drill-agents" title="查看接入终端"><span>接入终端：</span><b>' + num(data.agents) + '（在线 ' + num(onlineCount) + ' / 离线 ' + num(offlineCount) + '）</b></div>' +
         '<div class="vd-license__item"><span>接收报文：</span><b>' + num(ingest.packets || 0) + '</b></div>' +
-        '<div class="vd-license__item"><span>入库事件：</span><b>' + num(data.events) + '</b></div>' +
+        '<div class="vd-license__item vd-drillable" data-action="drill-events" title="查看告警明细"><span>入库事件：</span><b>' + num(data.events) + '</b></div>' +
         '<div class="vd-license__item"><span>拒绝报文：</span><b>' + num(ingest.rejected || 0) + '</b></div>' +
         '<a class="vd-showmore" href="#/agents"><span>查看更多</span><span aria-hidden="true">›</span></a>' +
         '</div></div></section>';
 
-      /* 右侧：告警信息 */
+      /* 右侧：告警信息（支持点击单条直接弹出文件详情抽屉） */
       var eventListHtml = recentEvents.length
-        ? recentEvents.map(function (event) {
+        ? recentEvents.map(function (event, idx) {
             var color = SEV_COLOR[event.severity] || '#999';
+            var fileName =
+              event.file_name ||
+              (event.path ? String(event.path).split(/[/\\]/).filter(Boolean).pop() : '') ||
+              '';
+            var title = (event.rule_name || event.rule_id) + (fileName ? ' · ' + fileName : '');
             return (
-              '<div class="vd-event-row" data-event-id="' + esc(event.representative_id || event.id) + '">' +
+              '<div class="vd-event-row vd-drillable" data-action="open-overview-drawer" data-overview-idx="' + idx + '" title="点击下钻查看文件敏感数据详情：' + esc(event.path || title) + '">' +
               '<span class="vd-event-row__desc-wrap">' +
               '<i class="vd-event-row__dot" style="background:' + color + '"></i>' +
-              '<span class="vd-event-row__desc" title="' + esc(event.rule_name || event.rule_id) + '">' +
+              '<span class="vd-event-row__desc">' +
               esc(event.rule_name || event.rule_id) + ' · ' + esc(event.username || event.hostname || '—') +
+              (fileName ? ' · ' + esc(fileName) : '') +
               '</span></span>' +
               '<span class="vd-event-row__time">' +
               esc(fmtTs(event.last_seen || event.received_at)) +
@@ -443,27 +452,27 @@
         '<div class="vd-warn__detail"><a class="vd-btn-small" href="#/events">查看详情</a></div>' +
         '<div class="vd-warn">' +
         '<div class="vd-warn__count">' +
-        '<div class="vd-warn__iconwrap">' +
+        '<div class="vd-warn__iconwrap vd-drillable" data-action="drill-events" title="查看全部告警">' +
         '<span class="vd-warn__icon" style="background-image:url(/static/img/vdc/warn.svg)"></span>' +
         '<span class="vd-warn__text"><span class="vd-count-title">告警信息</span>' +
         '<span class="vd-count-num vd-count-num--dark vd-count-num--warn">' + num(data.events) + '</span></span>' +
         '</div>' +
         '<div class="vd-warn__sort">' +
-        '<span class="vd-sort-item vd-sort-item--critical"><span>紧急告警</span><b>' + num(sev.critical || 0) + '</b></span>' +
-        '<span class="vd-sort-item vd-sort-item--danger"><span>重要告警</span><b>' + num(sev.high || 0) + '</b></span>' +
-        '<span class="vd-sort-item vd-sort-item--alarm"><span>次要告警</span><b>' + num(sev.medium || 0) + '</b></span>' +
+        '<span class="vd-sort-item vd-sort-item--critical vd-drillable" data-action="drill-events" data-severity="critical" title="下钻查看严重告警"><span>紧急告警</span><b>' + num(sev.critical || 0) + '</b></span>' +
+        '<span class="vd-sort-item vd-sort-item--danger vd-drillable" data-action="drill-events" data-severity="high" title="下钻查看高危告警"><span>重要告警</span><b>' + num(sev.high || 0) + '</b></span>' +
+        '<span class="vd-sort-item vd-sort-item--alarm vd-drillable" data-action="drill-events" data-severity="medium" title="下钻查看中危告警"><span>次要告警</span><b>' + num(sev.medium || 0) + '</b></span>' +
         '</div></div>' +
         '<div class="vd-warn__list">' + eventListHtml + '</div>' +
         '</div></section>';
 
-      /* 严重级别分布 */
+      /* 严重级别分布（支持点击条形按级别下钻） */
       var sevOrder = ['critical', 'high', 'medium', 'low', 'info'];
       var sevBars = sevOrder.map(function (key) {
         var count = Number(sev[key] || 0);
         var pct = sevTotal ? Math.round((count / sevTotal) * 100) : 0;
         var color = SEV_COLOR[key] || '#98a2bd';
         return (
-          '<div class="vd-bar-row">' +
+          '<div class="vd-bar-row vd-drillable" data-action="drill-events" data-severity="' + esc(key) + '" title="点击筛选「' + esc(SEVERITY_LABEL[key]) + '」级别告警">' +
           '<span class="vd-bar-row__label">' + esc(SEVERITY_LABEL[key]) + '</span>' +
           '<span class="vd-bar-row__track"><span class="vd-bar-row__fill" style="width:' + Math.max(pct, count ? 2 : 0) + '%;background:' + color + '"></span></span>' +
           '<span class="vd-bar-row__value">' + num(count) + ' · ' + pct + '%</span>' +
@@ -473,20 +482,20 @@
       var severityCard =
         '<section class="vd-card vd-card--left">' +
         '<div class="vd-chart-wrap">' +
-        '<div class="vd-chart-head"><span class="vd-chart-head__title">告警级别分布</span></div>' +
+        '<div class="vd-chart-head"><span class="vd-chart-head__title">告警级别分布</span><span class="vd-chart-head__sub">点击级别下钻</span></div>' +
         '<div class="vd-bars vd-bars--center">' + sevBars + '</div>' +
         '</div></section>';
 
       /* 终端接入状态 */
       var lastSeen = agent ? relative(agent.last_seen) : '—';
       var netCard =
-        '<section class="vd-card vd-card--left">' +
+        '<section class="vd-card vd-card--left vd-drillable" data-action="drill-agents" title="点击查看全部接入终端">' +
         '<div class="vd-chart-wrap">' +
-        '<div class="vd-chart-head"><span class="vd-chart-head__title">终端接入状态</span></div>' +
+        '<div class="vd-chart-head"><span class="vd-chart-head__title">终端接入状态</span><span class="vd-chart-head__sub">点击查看终端</span></div>' +
         '<div class="vd-net">' +
         '<span class="vd-net__icon" style="background-image:url(/static/img/vdc/net.svg)"></span>' +
-        '<span class="vd-net__text"><span class="vd-count-title">接入状态</span>' +
-        '<span class="vd-count-num ' + (serviceOk ? 'vd-count-num--ok' : 'vd-count-num--gray') + '">' + (serviceOk ? '正常' : '待接入') + '</span></span>' +
+        '<span class="vd-net__text"><span class="vd-count-title">在线状态</span>' +
+        '<span class="vd-count-num ' + (serviceOk ? 'vd-count-num--ok' : 'vd-count-num--gray') + '">' + (agents.length ? ('在线 ' + onlineCount + ' / ' + agents.length) : '待接入') + '</span></span>' +
         '<span class="vd-net__content">' +
         '<span class="vd-content-item"><span class="vd-content-label">接入地址</span>' +
         '<span class="vd-content-value">' + esc(agent ? (agent.remote_addr || '—') : '—') + '</span></span>' +
@@ -494,16 +503,17 @@
         '<span class="vd-content-value">' + esc(lastSeen) + '</span></span>' +
         '</span></div></div></section>';
 
-      /* 高频规则（横向条形） */
+      /* 高频规则（横向条形，支持按规则下钻） */
       var rules = data.top_rules || [];
       var ruleMax = rules.length ? Number(rules[0].count) || 1 : 1;
       var ruleRows = rules.length
         ? rules.slice(0, 8).map(function (rule) {
             var count = Number(rule.count || 0);
             var pct = Math.max(3, Math.round((count / ruleMax) * 100));
+            var ruleQ = rule.rule_name || rule.rule_id || '';
             return (
-              '<div class="vd-rank-row">' +
-              '<span class="vd-rank-row__label" title="' + esc(rule.rule_name || rule.rule_id) + '">' + esc(rule.rule_name || rule.rule_id) + '</span>' +
+              '<div class="vd-rank-row vd-drillable" data-action="drill-events" data-q="' + esc(ruleQ) + '" title="点击查看命中规则「' + esc(ruleQ) + '」的敏感文件">' +
+              '<span class="vd-rank-row__label">' + esc(ruleQ) + '</span>' +
               '<span class="vd-rank-row__track"><span class="vd-rank-row__fill" style="width:' + pct + '%"></span></span>' +
               '<span class="vd-rank-row__value">' + num(count) + '</span>' +
               '</div>'
@@ -514,7 +524,7 @@
         '<section class="vd-card vd-card--rest">' +
         '<div class="vd-chart-wrap">' +
         '<div class="vd-chart-head"><span class="vd-chart-head__title">高频规则</span>' +
-        '<span class="vd-chart-head__sub">Top ' + Math.min(8, rules.length) + ' · 命中次数</span></div>' +
+        '<span class="vd-chart-head__sub">Top ' + Math.min(8, rules.length) + ' · 点击规则下钻</span></div>' +
         '<div class="vd-rank">' + ruleRows + '</div>' +
         '</div></section>';
 
@@ -522,9 +532,9 @@
         '<section class="vd-card vd-card--rest">' +
         '<div class="vd-chart-wrap">' +
         '<div class="vd-chart-head"><span class="vd-chart-head__title">告警趋势</span>' +
-        '<span class="vd-chart-head__sub">近 14 天</span></div>' +
+        '<span class="vd-chart-head__sub">近 14 天 · <a href="#/events" style="color:var(--accent);text-decoration:none">查看明细 ›</a></span></div>' +
         '<div class="vd-chart"><div class="vd-chart__canvas">' + overviewTrendSvg(allEvents) + '</div>' +
-        '<div class="vd-legend"><span><i style="background:#1770e6"></i>告警文件（当前 ' +
+        '<div class="vd-legend vd-drillable" data-action="drill-events"><span><i style="background:#1770e6"></i>告警文件（当前 ' +
         num(data.files == null ? data.events : data.files) +
         ' 个 / ' +
         num(data.events) +
@@ -730,48 +740,300 @@
     );
   }
 
-  // 一个文件命中的全部规则明细（列表行展开时渲染）。
-  function hitsRowHtml(hits) {
-    var body = (hits || [])
-      .map(function (hit) {
+  var drawerState = {
+    group: null,
+    hits: [],
+    total: 0,
+    truncated: false,
+    loading: false,
+    error: '',
+    q: '',
+    sev: '',
+    shownLimit: 50
+  };
+
+  function copyText(text) {
+    if (!text) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () {
+          toast('已复制到剪贴板');
+        },
+        function () {
+          fallbackCopy(text);
+        }
+      );
+    } else {
+      fallbackCopy(text);
+    }
+  }
+
+  function fallbackCopy(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      toast('已复制到剪贴板');
+    } catch (e) {
+      toast('复制失败，请在详情中手动复制', { kind: 'warn' });
+    }
+    document.body.removeChild(ta);
+  }
+
+  function closeEventDrawer() {
+    var drawer = $('#detail-drawer');
+    var overlay = $('#detail-drawer-overlay');
+    if (drawer) {
+      drawer.classList.remove('open');
+      drawer.setAttribute('aria-hidden', 'true');
+    }
+    if (overlay) overlay.hidden = true;
+    drawerState.group = null;
+  }
+
+  function filteredDrawerHits() {
+    var q = (drawerState.q || '').trim().toLowerCase();
+    var sev = drawerState.sev || '';
+    return (drawerState.hits || []).filter(function (hit) {
+      if (sev && hit.severity !== sev) return false;
+      if (!q) return true;
+      var hay = [hit.rule_name, hit.rule_id, hit.masked, hit.matched, hit.snippet]
+        .join(' ')
+        .toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+  }
+
+  function renderDrawerHitsBody() {
+    var listEl = $('#drawer-hits-list');
+    var tipEl = $('#drawer-hits-tip');
+    if (!listEl) return;
+    if (drawerState.loading) {
+      listEl.innerHTML = '<div class="empty">正在加载命中明细…</div>';
+      if (tipEl) tipEl.textContent = '';
+      return;
+    }
+    if (drawerState.error) {
+      listEl.innerHTML = '<div class="empty">' + esc(drawerState.error) + '</div>';
+      if (tipEl) tipEl.textContent = '';
+      return;
+    }
+    var matched = filteredDrawerHits();
+    if (!matched.length) {
+      listEl.innerHTML = '<div class="empty">没有匹配的命中明细</div>';
+      if (tipEl) tipEl.textContent = '共 0 处';
+      return;
+    }
+    var visible = matched.slice(0, drawerState.shownLimit);
+    var cards = visible
+      .map(function (hit, idx) {
+        var val = hit.matched || hit.masked || '—';
+        var occ = Number(hit.occurrence_count) || 1;
         return (
-          '<tr>' +
-          '<td>' +
+          '<div class="hit-card">' +
+          '<div class="hit-card__head">' +
+          '<span class="pill">#' +
+          (idx + 1) +
+          '</span>' +
           sevBadge(hit.severity) +
-          '</td>' +
-          '<td>' +
+          '<span class="hit-card__rule">' +
           esc(hit.rule_name || hit.rule_id) +
-          '<div class="rule-id">' +
-          esc(hit.rule_id) +
-          '</div></td>' +
-          '<td class="cell-mono" style="word-break:break-all">' +
-          esc(hit.masked || '—') +
-          '</td>' +
-          '<td class="cell-sub" style="white-space:nowrap">第 ' +
+          '</span>' +
+          (occ > 1 ? '<span class="pill warn">重复 ' + num(occ) + ' 次</span>' : '') +
+          '<span class="hit-card__pos">第 ' +
           num(hit.line) +
-          ' 行</td>' +
-          '<td class="cell-sub" style="max-width:420px;word-break:break-all">' +
-          esc(hit.snippet || '—') +
-          '</td>' +
-          '<td class="cell-sub">' +
-          (Number(hit.occurrence_count) > 1 ? '重复 ' + num(hit.occurrence_count) + ' 次' : '—') +
-          '</td>' +
-          '</tr>'
+          ' 行' +
+          (hit.column > 0 ? ' :' + num(hit.column) : '') +
+          '</span>' +
+          '</div>' +
+          '<div class="hit-card__val">' +
+          esc(val) +
+          '</div>' +
+          (hit.snippet
+            ? '<div class="hit-card__snippet">' + esc(hit.snippet) + '</div>'
+            : '') +
+          '</div>'
         );
       })
       .join('');
-    return (
-      '<tr class="hits-row"><td colspan="9" style="background:#f7f8fa;padding:10px 14px">' +
-      '<div class="small muted hits-summary" style="margin-bottom:6px">该文件的全部命中（' +
-      num((hits || []).length) +
-      ' 处）</div>' +
-      '<table class="grid" style="margin:0"><thead><tr>' +
-      '<th style="width:90px">级别</th><th style="width:220px">规则</th><th>脱敏值</th>' +
-      '<th style="width:90px">位置</th><th>上下文</th><th style="width:90px">重复</th>' +
-      '</tr></thead><tbody>' +
-      body +
-      '</tbody></table></td></tr>'
-    );
+
+    if (matched.length > visible.length) {
+      cards +=
+        '<div style="text-align:center;padding:8px 0">' +
+        '<button class="btn btn-sm" data-action="drawer-load-more">加载更多（还剩 ' +
+        num(matched.length - visible.length) +
+        ' 处）</button></div>';
+    }
+    listEl.innerHTML = cards;
+    if (tipEl) {
+      var summary = '显示 ' + num(visible.length) + ' / ' + num(matched.length) + ' 处';
+      if (drawerState.truncated) {
+        summary += '（文件总命中 ' + num(drawerState.total) + ' 处，完整数据请导出）';
+      }
+      tipEl.textContent = summary;
+    }
+  }
+
+  function openEventDrawer(group) {
+    if (!group) return;
+    drawerState.group = group;
+    drawerState.hits = [];
+    drawerState.total = Number(group.hit_count) || 1;
+    drawerState.truncated = false;
+    drawerState.loading = true;
+    drawerState.error = '';
+    drawerState.q = '';
+    drawerState.sev = '';
+    drawerState.shownLimit = 50;
+
+    var drawer = $('#detail-drawer');
+    var overlay = $('#detail-drawer-overlay');
+    if (!drawer || !overlay) return;
+
+    var fileName =
+      group.file_name ||
+      (group.path ? String(group.path).split(/[/\\]/).filter(Boolean).pop() : '') ||
+      '未命名文件';
+    var statusPill = group.file_deleted
+      ? '<span class="pill danger">已删除</span>'
+      : group.file_encrypted
+        ? '<span class="pill info">已加密</span>'
+        : '<span class="pill ok">存在</span>';
+    var actionBtns =
+      '<button class="btn btn-sm" data-action="whitelist-event" data-path="' +
+      esc(group.path || '') +
+      '" data-value="' +
+      esc(group.matched || group.masked || '') +
+      '">加白名单</button>' +
+      (group.file_deleted
+        ? ''
+        : group.file_encrypted
+          ? '<button class="btn btn-sm" data-action="decrypt-event-file" data-id="' +
+            esc(group.representative_id) +
+            '" data-path="' +
+            esc(group.path || '') +
+            '">解密还原</button>'
+          : group.path
+            ? '<button class="btn btn-sm" data-action="encrypt-event-file" data-id="' +
+              esc(group.representative_id) +
+              '" data-path="' +
+              esc(group.path || '') +
+              '">加密文件</button>' +
+              '<button class="btn btn-sm btn-danger" data-action="delete-event-file" data-id="' +
+              esc(group.representative_id) +
+              '" data-path="' +
+              esc(group.path || '') +
+              '">删除文件</button>'
+            : '');
+
+    drawer.innerHTML =
+      '<div class="detail-drawer__head">' +
+      '<div class="detail-drawer__title-wrap">' +
+      '<h2 class="detail-drawer__title">' +
+      esc(fileName) +
+      '</h2>' +
+      '<div class="detail-drawer__meta-line">' +
+      sevBadge(group.severity) +
+      statusPill +
+      '<span class="pill">' +
+      num(group.rule_count || 1) +
+      ' 类规则 / ' +
+      num(group.hit_count || 1) +
+      ' 处命中</span>' +
+      '</div></div>' +
+      '<button class="icon-btn" data-action="close-drawer" title="关闭">✕</button>' +
+      '</div>' +
+      '<div class="detail-drawer__body">' +
+      '<div class="detail-info-card">' +
+      '<div class="detail-info-row"><span class="detail-info-label">文件路径</span>' +
+      '<div class="detail-info-value cell-mono" style="display:flex;align-items:flex-start;gap:8px">' +
+      '<span style="flex:1;min-width:0">' +
+      esc(group.path || '—') +
+      '</span>' +
+      (group.path
+        ? '<button class="btn-copy" data-action="copy-text" data-copy="' +
+          esc(group.path) +
+          '">复制</button>'
+        : '') +
+      '</div></div>' +
+      '<div class="detail-info-row"><span class="detail-info-label">终端 / 用户</span>' +
+      '<span class="detail-info-value">' +
+      esc(group.username || group.hostname || '—') +
+      ' · <span class="muted">' +
+      esc(group.hostname || '—') +
+      '</span></span></div>' +
+      '<div class="detail-info-row"><span class="detail-info-label">发现时间</span>' +
+      '<span class="detail-info-value">最近 ' +
+      esc(fmtTs(group.last_seen)) +
+      ' · 首次 ' +
+      esc(fmtTs(group.first_seen || group.last_seen)) +
+      '</span></div>' +
+      '<div class="detail-info-actions">' +
+      actionBtns +
+      '</div></div>' +
+      '<div class="hits-panel__bar">' +
+      '<div class="hits-panel__filters">' +
+      '<input class="input" id="drawer-hits-q" type="search" placeholder="筛选规则 / 敏感值 / 上下文">' +
+      '<select class="select" id="drawer-hits-sev">' +
+      '<option value="">全部级别</option>' +
+      '<option value="critical">严重</option>' +
+      '<option value="high">高危</option>' +
+      '<option value="medium">中危</option>' +
+      '<option value="low">低危</option>' +
+      '</select></div>' +
+      '<span class="small muted" id="drawer-hits-tip"></span>' +
+      '</div>' +
+      '<div class="hit-card-list" id="drawer-hits-list"></div>' +
+      '</div>';
+
+    overlay.hidden = false;
+    drawer.setAttribute('aria-hidden', 'false');
+    requestAnimationFrame(function () {
+      drawer.classList.add('open');
+    });
+    renderDrawerHitsBody();
+
+    var qInput = $('#drawer-hits-q');
+    var sevSelect = $('#drawer-hits-sev');
+    if (qInput) {
+      qInput.addEventListener('input', function () {
+        drawerState.q = qInput.value;
+        drawerState.shownLimit = 50;
+        renderDrawerHitsBody();
+      });
+    }
+    if (sevSelect) {
+      sevSelect.addEventListener('change', function () {
+        drawerState.sev = sevSelect.value;
+        drawerState.shownLimit = 50;
+        renderDrawerHitsBody();
+      });
+    }
+
+    api(
+      '/api/events/hits?agent_id=' +
+        encodeURIComponent(group.agent_id || '') +
+        '&path=' +
+        encodeURIComponent(group.path || '')
+    )
+      .then(function (data) {
+        if (drawerState.group !== group) return;
+        drawerState.loading = false;
+        drawerState.hits = data.items || [];
+        drawerState.total = Number(data.total) || drawerState.hits.length;
+        drawerState.truncated = Boolean(data.truncated);
+        renderDrawerHitsBody();
+      })
+      .catch(function (err) {
+        if (drawerState.group !== group) return;
+        drawerState.loading = false;
+        drawerState.error = err && err.message ? err.message : '加载命中明细失败';
+        renderDrawerHitsBody();
+      });
   }
 
   function eventsHtml() {
@@ -793,9 +1055,7 @@
 
     var rows = state.events.length
       ? state.events
-          .map(function (group) {
-            // 列表已按「终端 + 文件」聚合：这里把聚合行映射成原字段名，
-            // 下面的单元格模板保持不变，减少改动面。
+          .map(function (group, idx) {
             var event = {
               id: group.representative_id,
               received_at: group.last_seen,
@@ -829,30 +1089,33 @@
               loc += (loc ? ' :' : '第 ') + event.line + (event.column > 0 ? ':' + event.column : '') + (loc ? '' : ' 行');
             }
             var matchedText = event.matched || event.masked || '—';
-            var hasDistinctMasked =
-              event.matched && event.masked && event.matched !== event.masked;
             return (
-              '<tr>' +
-              '<td class="cell-sub" style="white-space:nowrap">' +
+              '<tr class="event-row" data-event-idx="' +
+              idx +
+              '">' +
+              '<td class="cell-sub">' +
+              '<div class="ellipsis" title="' +
+              esc(fmtTs(event.received_at)) +
+              '">' +
               esc(relative(event.received_at)) +
-              '<div class="cell-sub" style="font-size:11px">' +
+              '</div>' +
+              '<div class="cell-sub ellipsis" style="font-size:11px">' +
               esc(fmtTs(event.received_at)) +
               '</div>' +
-              (multi
-                ? '<div class="cell-sub" style="font-size:11px">首次 ' +
-                  esc(fmtTs(event.first_seen)) +
-                  '</div>'
-                : '') +
               '</td>' +
-              '<td><strong>' +
+              '<td>' +
+              '<strong class="ellipsis" title="' +
               esc(event.username || event.hostname) +
-              '</strong><div class="cell-sub">' +
+              '">' +
+              esc(event.username || event.hostname) +
+              '</strong>' +
+              '<div class="cell-sub ellipsis" title="' +
+              esc(event.hostname) +
+              '">' +
               esc(event.hostname) +
               '</div></td>' +
-              '<td>' +
+              '<td><div class="sev-stack">' +
               sevBadge(event.severity) +
-              '</td>' +
-              '<td>' +
               (multi
                 ? '<span class="pill">' +
                   num(event.rule_count) +
@@ -860,75 +1123,89 @@
                   num(event.hit_count) +
                   ' 处</span>'
                 : '<span class="pill">1 处</span>') +
-              '</td>' +
+              '</div></td>' +
               '<td>' +
+              '<div class="ellipsis" title="' +
               esc(event.rule_name || event.rule_id) +
-              '<div class="rule-id">' +
+              '">' +
+              esc(event.rule_name || event.rule_id) +
+              '</div>' +
+              '<div class="rule-id ellipsis" title="' +
+              esc(event.rule_id) +
+              '">' +
               esc(event.rule_id) +
               '</div></td>' +
-              '<td style="max-width:240px">' +
-              '<div><strong>' +
+              '<td>' +
+              '<div class="file-title ellipsis" title="' +
               esc(fileName) +
-              '</strong></div>' +
+              '">' +
+              esc(fileName) +
+              '</div>' +
               (loc
-                ? '<div class="cell-sub cell-mono" style="font-size:11px;word-break:break-all">' +
+                ? '<div class="file-path-row">' +
+                  '<span class="file-path-text" title="' +
                   esc(loc) +
+                  '">' +
+                  esc(loc) +
+                  '</span>' +
+                  (event.path
+                    ? '<button class="btn-copy" data-action="copy-text" data-copy="' +
+                      esc(event.path) +
+                      '" title="复制完整路径">复制</button>'
+                    : '') +
                   '</div>'
                 : '') +
               '</td>' +
-              '<td class="cell-mono" style="max-width:220px;word-break:break-all">' +
-              '<div>' +
+              '<td>' +
+              '<div class="match-preview clamp-2" title="' +
+              esc(matchedText) +
+              '">' +
               esc(matchedText) +
               '</div>' +
-              (hasDistinctMasked
-                ? '<div class="cell-sub" style="font-size:11px">脱敏: ' +
-                  esc(event.masked) +
+              (event.snippet
+                ? '<div class="snippet-preview clamp-2" title="' +
+                  esc(event.snippet) +
+                  '">' +
+                  esc(event.snippet) +
                   '</div>'
                 : '') +
               '</td>' +
-              '<td class="cell-sub" style="max-width:260px;word-break:break-all">' +
-              esc(event.snippet || '—') +
-              '</td>' +
-              '<td style="white-space:nowrap">' +
-              (multi
-                ? '<button class="btn btn-sm" data-action="toggle-event-hits" data-agent="' +
-                  esc(event.agent_id) +
-                  '" data-path="' +
-                  esc(event.path || '') +
-                  '">查看明细</button> '
-                : '') +
+              '<td><div class="action-group">' +
+              '<button class="btn btn-sm" data-action="open-event-drawer" data-event-idx="' +
+              idx +
+              '">详情</button>' +
               '<button class="btn btn-sm" data-action="whitelist-event" data-path="' +
               esc(event.path || '') +
               '" data-value="' +
               esc(event.matched || event.masked || '') +
-              '">加白名单</button> ' +
+              '">加白</button>' +
               (event.file_deleted
-                ? '<span class="pill">已删除</span>'
+                ? '<span class="pill danger">已删除</span>'
                 : event.file_encrypted
-                  ? '<span class="pill">已加密</span> ' +
+                  ? '<span class="pill info">已加密</span>' +
                     '<button class="btn btn-sm" data-action="decrypt-event-file" data-id="' +
                     esc(event.id) +
                     '" data-path="' +
                     esc(event.path) +
-                    '">解密还原</button>'
+                    '">解密</button>'
                   : event.path
                     ? '<button class="btn btn-sm" data-action="encrypt-event-file" data-id="' +
                       esc(event.id) +
                       '" data-path="' +
                       esc(event.path) +
-                      '">加密文件</button> ' +
-                      '<button class="btn btn-sm" data-action="delete-event-file" data-id="' +
+                      '">加密</button>' +
+                      '<button class="btn btn-sm btn-danger" data-action="delete-event-file" data-id="' +
                       esc(event.id) +
                       '" data-path="' +
                       esc(event.path) +
-                      '">删除文件</button>'
+                      '">删除</button>'
                     : '') +
-              '</td>' +
+              '</div></td>' +
               '</tr>'
             );
           })
           .join('')
-      : '<tr><td colspan="9"><div class="empty">没有符合条件的告警</div></td></tr>';
+      : '<tr><td colspan="7"><div class="empty">没有符合条件的告警</div></td></tr>';
 
     var totalPages = Math.max(1, Math.ceil(state.eventsTotal / state.pageSize));
     var from = state.eventsTotal ? state.page * state.pageSize + 1 : 0;
@@ -953,9 +1230,11 @@
       '<button class="btn btn-sm" data-action="export-html">导出 HTML</button>' +
       '<button class="btn btn-sm" data-action="reset-filters">重置</button>' +
       '</div>' +
-      '<div class="table-wrap"><table class="grid"><thead><tr>' +
-      '<th>时间</th><th>用户 / 主机</th><th>级别</th><th>类型</th><th>规则</th>' +
-      '<th>文件 / 位置</th><th>命中内容</th><th>上下文</th><th>操作</th>' +
+      '<div class="table-wrap events-table-wrap"><table class="grid grid-fixed"><thead><tr>' +
+      '<th class="col-time">时间</th><th class="col-user">用户 / 主机</th>' +
+      '<th class="col-sev">级别 / 命中</th><th class="col-rule">规则</th>' +
+      '<th class="col-file">文件与路径</th><th class="col-match">命中内容与上下文</th>' +
+      '<th class="col-actions">操作</th>' +
       '</tr></thead><tbody>' +
       rows +
       '</tbody></table></div>' +
@@ -1395,24 +1674,41 @@
     });
   }
 
+  // 客户端心跳周期为 300 秒（5 分钟）；超过 11 分钟（660 秒）未上报视为离线。
+  var AGENT_ONLINE_WINDOW_SECS = 660;
+
+  function isAgentOnline(agent) {
+    if (!agent || !agent.last_seen) return false;
+    var nowSec = Math.floor(Date.now() / 1000);
+    return nowSec - Number(agent.last_seen) <= AGENT_ONLINE_WINDOW_SECS;
+  }
+
   function agentsHtml() {
     var latest = (state.sync && state.sync.latest_revision) || 0;
     var byAgent = {};
     ((state.sync && state.sync.agents) || []).forEach(function (item) {
       byAgent[item.agent_id] = item.applied_revision;
     });
+    var onlineCount = state.agents.filter(isAgentOnline).length;
+    var offlineCount = Math.max(0, state.agents.length - onlineCount);
 
     var rows = state.agents.length
       ? state.agents
           .map(function (agent) {
             var applied = byAgent[agent.id] || 0;
             var inSync = applied >= latest;
+            var online = isAgentOnline(agent);
             return (
               '<tr><td><strong>' +
               esc(agent.hostname) +
               '</strong><div class="cell-sub">' +
               esc(agent.id.slice(0, 12)) +
               '…</div></td>' +
+              '<td>' +
+              (online
+                ? '<span class="pill ok" title="最近心跳：' + esc(fmtTs(agent.last_seen)) + '">● 在线</span>'
+                : '<span class="pill danger" title="最后在线：' + esc(fmtTs(agent.last_seen)) + '">● 离线</span>') +
+              '</td>' +
               '<td>' +
               (agent.username ? esc(agent.username) : '<span class="cell-sub">—</span>') +
               '</td>' +
@@ -1427,7 +1723,9 @@
                 ? '<span class="pill ok">已同步 v' + applied + '</span>'
                 : '<span class="pill warn">v' + applied + ' / 最新 v' + latest + '</span>') +
               '</td>' +
-              '<td class="cell-sub">' +
+              '<td class="cell-sub" title="' +
+              esc(fmtTs(agent.last_seen)) +
+              '">' +
               esc(relative(agent.last_seen)) +
               '<div style="font-size:11px">' +
               esc(agent.remote_addr || '') +
@@ -1451,18 +1749,22 @@
             );
           })
           .join('')
-      : '<tr><td colspan="7"><div class="empty">还没有终端接入</div></td></tr>';
+      : '<tr><td colspan="8"><div class="empty">还没有终端接入</div></td></tr>';
 
     return (
       '<section class="card"><div class="card-head"><div><h2>已接入终端</h2>' +
       '<div class="small muted" style="margin-top:2px">共 ' +
       state.agents.length +
-      ' 台，' +
+      ' 台（在线 ' +
+      onlineCount +
+      ' 台 · 离线 ' +
+      offlineCount +
+      ' 台），' +
       ((state.sync && state.sync.up_to_date) || 0) +
       ' 台已应用最新规则 v' +
       latest +
       '</div></div></div><div class="table-wrap"><table class="grid">' +
-      '<thead><tr><th>主机</th><th>用户</th><th>平台</th><th>客户端版本</th>' +
+      '<thead><tr><th>主机</th><th>在线状态</th><th>用户</th><th>平台</th><th>客户端版本</th>' +
       '<th>规则同步</th><th>最近上报</th><th></th></tr></thead><tbody>' +
       rows +
       '</tbody></table></div></section>'
@@ -1512,7 +1814,7 @@
               esc(item.actor) +
               '</td><td class="cell-mono">' +
               esc(item.action) +
-              '</td><td class="cell-sub">' +
+              '</td><td class="cell-sub audit-detail-cell">' +
               esc(item.detail) +
               '</td></tr>'
             );
@@ -1666,6 +1968,14 @@
     var actionEl = event.target.closest('[data-action]');
     if (!actionEl) {
       if (event.target.classList && event.target.classList.contains('modal-backdrop')) closeModal();
+      if (event.target.id === 'detail-drawer-overlay') closeEventDrawer();
+      var rowEl = event.target.closest('tr.event-row[data-event-idx]');
+      if (rowEl && !event.target.closest('button, a, input, select')) {
+        var idx = Number(rowEl.dataset.eventIdx);
+        if (!isNaN(idx) && state.events[idx]) {
+          openEventDrawer(state.events[idx]);
+        }
+      }
       return;
     }
     var action = actionEl.dataset.action;
@@ -1679,6 +1989,28 @@
         window.__pendingConfirm = null;
         closeModal();
         if (callback) callback();
+        break;
+      }
+      case 'open-overview-drawer': {
+        var ovIdx = Number(actionEl.dataset.overviewIdx);
+        if (!isNaN(ovIdx) && state.overviewEvents && state.overviewEvents[ovIdx]) {
+          openEventDrawer(state.overviewEvents[ovIdx]);
+        }
+        break;
+      }
+      case 'drill-events': {
+        state.filters = {
+          user: actionEl.dataset.user || '',
+          category: actionEl.dataset.category || '',
+          severity: actionEl.dataset.severity || '',
+          q: actionEl.dataset.q || ''
+        };
+        state.page = 0;
+        location.hash = '#/events';
+        break;
+      }
+      case 'drill-agents': {
+        location.hash = '#/agents';
         break;
       }
       case 'filter-user':
@@ -1889,37 +2221,24 @@
         });
         break;
       }
-      // 展开/收起某个文件的全部命中明细。数据仍逐条保存，只是列表按文件聚合。
-      case 'toggle-event-hits': {
-        var hitsRow = actionEl.closest('tr');
-        var following = hitsRow ? hitsRow.nextElementSibling : null;
-        if (following && following.className && String(following.className).indexOf('hits-row') >= 0) {
-          following.parentNode.removeChild(following);
-          actionEl.textContent = '查看明细';
-          break;
+      case 'copy-text': {
+        copyText(actionEl.dataset.copy || '');
+        break;
+      }
+      case 'open-event-drawer': {
+        var evIdx = Number(actionEl.dataset.eventIdx);
+        if (!isNaN(evIdx) && state.events[evIdx]) {
+          openEventDrawer(state.events[evIdx]);
         }
-        var hitsAgent = actionEl.dataset.agent || '';
-        var hitsPath = actionEl.dataset.path || '';
-        api(
-          '/api/events/hits?agent_id=' +
-            encodeURIComponent(hitsAgent) +
-            '&path=' +
-            encodeURIComponent(hitsPath)
-        )
-          .then(function (data) {
-            if (!hitsRow) return;
-            hitsRow.insertAdjacentHTML('afterend', hitsRowHtml(data.items || []));
-            if (data.truncated && hitsRow.nextElementSibling) {
-              var shown = (data.items || []).length;
-              var total = Number(data.total) || shown;
-              var tip = hitsRow.nextElementSibling.querySelector('.hits-summary');
-              if (tip) {
-                tip.textContent = '该文件共 ' + total + ' 处命中，仅展示前 ' + shown + ' 处（如需全部请导出）';
-              }
-            }
-            actionEl.textContent = '收起明细';
-          })
-          .catch(showError);
+        break;
+      }
+      case 'close-drawer': {
+        closeEventDrawer();
+        break;
+      }
+      case 'drawer-load-more': {
+        drawerState.shownLimit += 50;
+        renderDrawerHitsBody();
         break;
       }
       case 'whitelist-event': {
@@ -2105,4 +2424,10 @@
       }
     });
   }
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+      closeEventDrawer();
+    }
+  });
 })();
