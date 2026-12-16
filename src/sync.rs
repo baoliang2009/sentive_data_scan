@@ -174,6 +174,10 @@ pub fn fetch_commands(config: &Config, identity: &Identity) -> Result<Vec<Remote
 struct AgentStateResp {
     #[serde(default)]
     items: Vec<crate::server::store::AgentReportedItem>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_offset: Option<usize>,
 }
 
 /// 从服务端拉取该终端已上报的文件状态并写入本地 `reported_events` 表。
@@ -189,32 +193,51 @@ pub fn sync_state_from_server(
         return Ok(None);
     };
     let token = config.server.agent_token.trim();
-    let path = format!(
-        "/api/agent/state?agent_id={}",
-        percent_encode(&identity.agent_id)
-    );
-    let (status, body) = http_request(
-        "GET",
-        &base_url,
-        &path,
-        token,
-        None,
-        config.server.insecure_tls,
-    )?;
-    if status == 401 {
-        bail!("同步服务端终端状态鉴权失败（401），请检查 [server] agent_token");
+    let mut total_inserted = 0usize;
+    let mut offset = 0usize;
+    // 服务端按分页返回（默认每页 1000 条）；这里循环拉取直到 has_more=false，
+    // 避免命中多的历史终端一次响应超过 8 MiB 客户端上限导致同步失败。
+    loop {
+        let path = format!(
+            "/api/agent/state?agent_id={}&limit=1000&offset={offset}",
+            percent_encode(&identity.agent_id)
+        );
+        let (status, body) = http_request(
+            "GET",
+            &base_url,
+            &path,
+            token,
+            None,
+            config.server.insecure_tls,
+        )?;
+        if status == 401 {
+            bail!("同步服务端终端状态鉴权失败（401），请检查 [server] agent_token");
+        }
+        if !(200..300).contains(&status) {
+            bail!("同步服务端终端状态失败：HTTP {status}");
+        }
+        let resp: AgentStateResp =
+            serde_json::from_slice(&body).context("解析终端状态 JSON 失败")?;
+        let batch: Vec<(String, String, String)> = resp
+            .items
+            .into_iter()
+            .map(|item| (item.path, item.rule_id, item.match_hash))
+            .collect();
+        total_inserted += store.mark_reported_batch(&batch, &base_url)?;
+        if !resp.has_more {
+            break;
+        }
+        let next = resp.next_offset.unwrap_or(offset + 1000);
+        if next <= offset {
+            break;
+        }
+        offset = next;
+        // 防御异常服务端无限翻页。
+        if offset > 1_000_000 {
+            break;
+        }
     }
-    if !(200..300).contains(&status) {
-        bail!("同步服务端终端状态失败：HTTP {status}");
-    }
-    let resp: AgentStateResp = serde_json::from_slice(&body).context("解析终端状态 JSON 失败")?;
-    let batch: Vec<(String, String, String)> = resp
-        .items
-        .into_iter()
-        .map(|item| (item.path, item.rule_id, item.match_hash))
-        .collect();
-    let synced = store.mark_reported_batch(&batch, &base_url)?;
-    Ok(Some(synced))
+    Ok(Some(total_inserted))
 }
 
 /// 回传远程指令执行结果。
@@ -270,6 +293,7 @@ pub fn process_remote_commands(
     let Ok(identity) = Identity::load_or_create(store, active_config) else {
         return RemoteControlSignal::Continue;
     };
+    flush_pending_acks(base_config, store, &identity);
     let commands = match fetch_commands(base_config, &identity) {
         Ok(items) => items,
         Err(error) => {
@@ -283,12 +307,13 @@ pub fn process_remote_commands(
             "delete_file" => match safe_delete_file(active_config, store, &cmd.target_path) {
                 Ok(msg) => {
                     tracing::info!(path = %cmd.target_path, "已根据服务端指令删除敏感文件");
-                    let _ = ack_command(base_config, &identity, cmd.id, "done", &msg);
+                    ack_or_queue(base_config, store, &identity, cmd.id, "done", &msg);
                 }
                 Err(error) => {
                     tracing::warn!(path = %cmd.target_path, error = %error, "执行服务端删除文件指令失败");
-                    let _ = ack_command(
+                    ack_or_queue(
                         base_config,
+                        store,
                         &identity,
                         cmd.id,
                         "failed",
@@ -300,12 +325,13 @@ pub fn process_remote_commands(
                 match safe_encrypt_file(active_config, store, &cmd.target_path, &cmd.payload) {
                     Ok(msg) => {
                         tracing::info!(path = %cmd.target_path, "已根据服务端指令加密敏感文件");
-                        let _ = ack_command(base_config, &identity, cmd.id, "done", &msg);
+                        ack_or_queue(base_config, store, &identity, cmd.id, "done", &msg);
                     }
                     Err(error) => {
                         tracing::warn!(path = %cmd.target_path, error = %error, "执行服务端加密文件指令失败");
-                        let _ = ack_command(
+                        ack_or_queue(
                             base_config,
+                            store,
                             &identity,
                             cmd.id,
                             "failed",
@@ -318,12 +344,13 @@ pub fn process_remote_commands(
                 match safe_decrypt_file(active_config, store, &cmd.target_path, &cmd.payload) {
                     Ok(msg) => {
                         tracing::info!(path = %cmd.target_path, "已根据服务端指令解密还原文件");
-                        let _ = ack_command(base_config, &identity, cmd.id, "done", &msg);
+                        ack_or_queue(base_config, store, &identity, cmd.id, "done", &msg);
                     }
                     Err(error) => {
                         tracing::warn!(path = %cmd.target_path, error = %error, "执行服务端解密文件指令失败");
-                        let _ = ack_command(
+                        ack_or_queue(
                             base_config,
+                            store,
                             &identity,
                             cmd.id,
                             "failed",
@@ -334,8 +361,9 @@ pub fn process_remote_commands(
             }
             "stop" => {
                 tracing::info!("收到服务端停止指令，正在回执并优雅退出");
-                let _ = ack_command(
+                ack_or_queue(
                     base_config,
+                    store,
                     &identity,
                     cmd.id,
                     "done",
@@ -352,13 +380,21 @@ pub fn process_remote_commands(
                         format!("移除开机自启出现警告（{error:#}），已触发客户端退出")
                     }
                 };
-                let _ = ack_command(base_config, &identity, cmd.id, "done", &uninstall_msg);
+                ack_or_queue(
+                    base_config,
+                    store,
+                    &identity,
+                    cmd.id,
+                    "done",
+                    &uninstall_msg,
+                );
                 cleanup_local_installation(active_config);
                 signal = RemoteControlSignal::Uninstall;
             }
             other => {
-                let _ = ack_command(
+                ack_or_queue(
                     base_config,
+                    store,
                     &identity,
                     cmd.id,
                     "failed",
@@ -371,6 +407,60 @@ pub fn process_remote_commands(
         }
     }
     signal
+}
+
+/// 回传指令状态；失败时落盘等待下一轮重试，不能静默丢弃。
+///
+/// 回执丢失会让服务端 120 秒后重发同一指令：加密/解密虽然已做幂等，
+/// 但服务端状态会长期停在旧值，所以本地必须补偿回执。
+fn ack_or_queue(
+    config: &Config,
+    store: &Store,
+    identity: &Identity,
+    command_id: i64,
+    status: &str,
+    message: &str,
+) {
+    match ack_command(config, identity, command_id, status, message) {
+        Ok(()) => {
+            let _ = store.clear_pending_ack(command_id);
+        }
+        Err(error) => {
+            tracing::warn!(
+                command_id,
+                error = %error,
+                "回传指令状态失败，已保存并将在后续轮询重试"
+            );
+            if let Err(queue_error) = store.queue_pending_ack(command_id, status, message) {
+                tracing::warn!(
+                    command_id,
+                    error = %queue_error,
+                    "保存待重试回执失败"
+                );
+            }
+        }
+    }
+}
+
+fn flush_pending_acks(config: &Config, store: &Store, identity: &Identity) {
+    let Ok(pending) = store.pending_acks() else {
+        return;
+    };
+    for (command_id, status, message) in pending {
+        match ack_command(config, identity, command_id, &status, &message) {
+            Ok(()) => {
+                let _ = store.clear_pending_ack(command_id);
+            }
+            Err(error) => {
+                tracing::debug!(
+                    command_id,
+                    error = %error,
+                    "补偿回执仍未送达，稍后重试"
+                );
+                break;
+            }
+        }
+    }
 }
 
 fn cleanup_local_installation(config: &Config) {
@@ -408,7 +498,14 @@ fn validate_managed_path(
         let root_canon = dunce::canonicalize(root).unwrap_or_else(|_| root.clone());
         canonical.starts_with(&root_canon)
     });
-    let in_store = store.has_file_or_finding(&target) || store.has_file_or_finding(&canonical);
+    let mut candidate_paths = vec![target.clone()];
+    if canonical != target {
+        candidate_paths.push(canonical.clone());
+    }
+    let in_store = candidate_paths.iter().any(|path| {
+        store.has_file_or_finding(path)
+            || store.encrypted_file_record(path).ok().flatten().is_some()
+    });
     if !in_roots && !in_store {
         bail!("目标文件不在受管目录或扫描台账中，已拒绝操作");
     }
@@ -426,19 +523,119 @@ fn ensure_regular_non_symlink(path: &std::path::Path) -> Result<()> {
 
 fn safe_delete_file(config: &Config, store: &Store, raw_path: &str) -> Result<String> {
     let (target, canonical) = validate_managed_path(config, store, raw_path)?;
-    if !target.exists() {
-        remove_store_records(store, &target, &canonical);
-        return Ok("文件已不存在，已清理本地台账".to_string());
+    let enc_path = resolve_encrypted_path(store, &target, raw_path);
+    let mut deleted_any = false;
+    if target.exists() {
+        ensure_regular_non_symlink(&target)?;
+        std::fs::remove_file(&target)
+            .with_context(|| format!("删除文件失败: {}", target.display()))?;
+        deleted_any = true;
     }
-    ensure_regular_non_symlink(&target)?;
-    std::fs::remove_file(&target).with_context(|| format!("删除文件失败: {}", target.display()))?;
+    // 若该文件已被加密，证书/密文（.dsenc）同样必须清理，否则“删除”后
+    // 磁盘上仍残留可解密的密文文件。
+    if enc_path.exists() {
+        ensure_regular_non_symlink(&enc_path)?;
+        std::fs::remove_file(&enc_path)
+            .with_context(|| format!("删除加密文件失败: {}", enc_path.display()))?;
+        deleted_any = true;
+    }
     remove_store_records(store, &target, &canonical);
-    Ok("已删除文件".to_string())
+    let _ = store.remove_encrypted_file(&target);
+    let _ = store.remove_encrypted_file(&canonical);
+    if deleted_any {
+        Ok("已删除文件".to_string())
+    } else {
+        Ok("文件已不存在，已清理本地台账".to_string())
+    }
 }
 
 fn encrypted_file_path(raw_path: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{raw_path}.{}", crate::crypto::ENCRYPTED_EXT))
 }
+
+fn resolve_encrypted_path(
+    store: &Store,
+    target: &std::path::Path,
+    raw_path: &str,
+) -> std::path::PathBuf {
+    store
+        .encrypted_file_record(target)
+        .ok()
+        .flatten()
+        .map(|(enc, _)| enc)
+        .unwrap_or_else(|| encrypted_file_path(raw_path))
+}
+
+/// 原文件权限（Unix 生效，其他平台返回 None）。
+fn original_file_mode(path: &std::path::Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| meta.permissions().mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn apply_file_mode(path: &std::path::Path, mode: Option<u32>) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = mode.unwrap_or(0o600) & 0o777;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("设置文件权限失败: {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+    Ok(())
+}
+
+fn write_private_temp(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("创建临时文件失败: {}", path.display()))?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error).with_context(|| format!("写入临时文件失败: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn replace_file(tmp_path: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        if dest.exists() {
+            std::fs::remove_file(dest)
+                .with_context(|| format!("移除旧文件失败: {}", dest.display()))?;
+        }
+    }
+    std::fs::rename(tmp_path, dest).with_context(|| {
+        format!(
+            "重命名临时文件失败: {} -> {}",
+            tmp_path.display(),
+            dest.display()
+        )
+    })
+}
+
+/// 加密/解密一次读入内存；超过该大小在一次处理中直接拒绝，避免 OOM。
+const MAX_CRYPTO_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 fn safe_encrypt_file(
     config: &Config,
@@ -447,24 +644,69 @@ fn safe_encrypt_file(
     key_b64: &str,
 ) -> Result<String> {
     let (target, canonical) = validate_managed_path(config, store, raw_path)?;
+    let out_path = encrypted_file_path(raw_path);
+    // 幂等：上一次已加密成功但回执丢失导致重试时，原明文已不存在，
+    // 只要密文文件存在且格式正确就视为成功，不要再报「文件不存在」。
     if !target.exists() {
+        if out_path.exists() {
+            ensure_regular_non_symlink(&out_path)?;
+            let blob = std::fs::read(&out_path)
+                .with_context(|| format!("读取加密文件失败: {}", out_path.display()))?;
+            if blob.starts_with(b"DSENC1") {
+                let _ = store.record_encrypted_file(&target, &out_path, 0o600);
+                return Ok(format!("文件已加密为 {}", out_path.display()));
+            }
+        }
         bail!("待加密文件不存在: {}", target.display());
     }
     ensure_regular_non_symlink(&target)?;
+    let mode = original_file_mode(&target);
+    let file_size = std::fs::metadata(&target)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    if file_size > MAX_CRYPTO_FILE_BYTES {
+        bail!(
+            "文件超过加密大小上限（{} MiB）: {}",
+            MAX_CRYPTO_FILE_BYTES / 1024 / 1024,
+            target.display()
+        );
+    }
     let plaintext =
         std::fs::read(&target).with_context(|| format!("读取文件失败: {}", target.display()))?;
+    if plaintext.len() as u64 > MAX_CRYPTO_FILE_BYTES {
+        bail!(
+            "文件超过加密大小上限（{} MiB）: {}",
+            MAX_CRYPTO_FILE_BYTES / 1024 / 1024,
+            target.display()
+        );
+    }
     let encrypted = crate::crypto::encrypt_bytes(&plaintext, key_b64)?;
 
-    let out_path = encrypted_file_path(raw_path);
-    let tmp_path =
-        std::path::PathBuf::from(format!("{raw_path}.{}.tmp", crate::crypto::ENCRYPTED_EXT));
-    std::fs::write(&tmp_path, &encrypted)
-        .with_context(|| format!("写入临时加密文件失败: {}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, &out_path)
-        .with_context(|| format!("生成加密文件失败: {}", out_path.display()))?;
-    std::fs::remove_file(&target)
-        .with_context(|| format!("删除原明文文件失败: {}", target.display()))?;
-    remove_store_records(store, &target, &canonical);
+    let tmp_path = std::path::PathBuf::from(format!(
+        "{}.{}.{}.tmp",
+        raw_path,
+        crate::crypto::ENCRYPTED_EXT,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+    write_private_temp(&tmp_path, &encrypted)?;
+    if let Err(error) = replace_file(&tmp_path, &out_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    let _ = apply_file_mode(&out_path, mode);
+    if let Err(error) = std::fs::remove_file(&target) {
+        // 明文删除失败：回滚密文，避免留下两份且服务端误以为已加密。
+        let _ = std::fs::remove_file(&out_path);
+        return Err(error).with_context(|| format!("删除原明文文件失败: {}", target.display()));
+    }
+    let _ = store.record_encrypted_file(&target, &out_path, mode.unwrap_or(0o600));
+    // 加密不是“删除”：保留 reported_events，解密还原后同一份内容不会被
+    // 当成新告警重复上报；只清理本地文件台账与命中。
+    let _ = store.remove_local_records(&target);
+    if canonical != target {
+        let _ = store.remove_local_records(&canonical);
+    }
     Ok(format!("已加密为 {}", out_path.display()))
 }
 
@@ -474,26 +716,72 @@ fn safe_decrypt_file(
     raw_path: &str,
     key_b64: &str,
 ) -> Result<String> {
-    let (target, _canonical) = validate_managed_path(config, store, raw_path)?;
-    let enc_path = encrypted_file_path(raw_path);
+    let (target, canonical) = validate_managed_path(config, store, raw_path)?;
+    let enc_path = resolve_encrypted_path(store, &target, raw_path);
+    if enc_path.exists() && target.exists() {
+        // 上一次解密已还原明文但清理密文失败（例如重试）时，若明文已存在
+        // 就补齐清理并视为成功；否则拒绝覆盖，避免悄悄覆盖用户新编辑的内容。
+        let blob = std::fs::read(&enc_path).ok();
+        let plaintext_ok = blob
+            .as_deref()
+            .and_then(|blob| crate::crypto::decrypt_bytes(blob, key_b64).ok());
+        let existing = std::fs::read(&target).ok();
+        if let (Some(decrypted), Some(existing)) = (plaintext_ok, existing) {
+            if decrypted == existing {
+                let _ = std::fs::remove_file(&enc_path);
+                let _ = store.remove_encrypted_file(&target);
+                let _ = store.remove_encrypted_file(&canonical);
+                return Ok(format!("文件已解密还原到 {}", target.display()));
+            }
+        }
+        bail!("目标明文文件已存在，拒绝覆盖: {}", target.display());
+    }
+    let remembered_mode = store
+        .encrypted_file_record(&target)
+        .ok()
+        .flatten()
+        .map(|(_, mode)| mode);
+    // 幂等：上一次已解密成功但回执丢失导致重试时，密文已被清理、明文已还原，
+    // 直接回报成功，而不是报「待解密文件不存在」让服务端长期停在已加密。
     if !enc_path.exists() {
+        if target.exists() {
+            let _ = store.remove_encrypted_file(&target);
+            let _ = store.remove_encrypted_file(&canonical);
+            return Ok(format!("文件已解密还原到 {}", target.display()));
+        }
         bail!("待解密文件不存在: {}", enc_path.display());
     }
     ensure_regular_non_symlink(&enc_path)?;
     let blob = std::fs::read(&enc_path)
         .with_context(|| format!("读取加密文件失败: {}", enc_path.display()))?;
+    if blob.len() as u64 > MAX_CRYPTO_FILE_BYTES + 64 {
+        bail!(
+            "加密文件超过解密大小上限（{} MiB）: {}",
+            MAX_CRYPTO_FILE_BYTES / 1024 / 1024,
+            enc_path.display()
+        );
+    }
     let plaintext = crate::crypto::decrypt_bytes(&blob, key_b64)?;
 
-    let tmp_path = std::path::PathBuf::from(format!("{raw_path}.dec.tmp"));
-    std::fs::write(&tmp_path, &plaintext)
-        .with_context(|| format!("写入临时解密文件失败: {}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, &target)
-        .with_context(|| format!("还原明文文件失败: {}", target.display()))?;
+    let tmp_path = std::path::PathBuf::from(format!("{}.dec.{}.tmp", raw_path, std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    write_private_temp(&tmp_path, &plaintext)?;
+    let _ = apply_file_mode(&tmp_path, remembered_mode);
+    if let Err(error) = replace_file(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
     let _ = std::fs::remove_file(&enc_path);
+    let _ = store.remove_encrypted_file(&target);
+    let _ = store.remove_encrypted_file(&canonical);
     Ok(format!("已解密还原到 {}", target.display()))
 }
 
 fn remove_store_records(store: &Store, target: &std::path::Path, canonical: &std::path::Path) {
+    let _ = store.clear_reported(target);
+    if canonical != target {
+        let _ = store.clear_reported(canonical);
+    }
     let _ = store.remove_file(target);
     if canonical != target {
         let _ = store.remove_file(canonical);

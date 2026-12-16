@@ -762,7 +762,7 @@
       .join('');
     return (
       '<tr class="hits-row"><td colspan="9" style="background:#f7f8fa;padding:10px 14px">' +
-      '<div class="small muted" style="margin-bottom:6px">该文件的全部命中（' +
+      '<div class="small muted hits-summary" style="margin-bottom:6px">该文件的全部命中（' +
       num((hits || []).length) +
       ' 处）</div>' +
       '<table class="grid" style="margin:0"><thead><tr>' +
@@ -1909,6 +1909,14 @@
           .then(function (data) {
             if (!hitsRow) return;
             hitsRow.insertAdjacentHTML('afterend', hitsRowHtml(data.items || []));
+            if (data.truncated && hitsRow.nextElementSibling) {
+              var shown = (data.items || []).length;
+              var total = Number(data.total) || shown;
+              var tip = hitsRow.nextElementSibling.querySelector('.hits-summary');
+              if (tip) {
+                tip.textContent = '该文件共 ' + total + ' 处命中，仅展示前 ' + shown + ' 处（如需全部请导出）';
+              }
+            }
             actionEl.textContent = '收起明细';
           })
           .catch(showError);

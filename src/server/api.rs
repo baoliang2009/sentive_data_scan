@@ -182,8 +182,35 @@ pub fn handle_agent(request: &Request, state: &AppState) -> (u16, &'static str, 
             if agent_id.trim().is_empty() {
                 return error_response(400, "缺少 agent_id");
             }
-            match state.store.agent_reported_state(agent_id) {
-                Ok(items) => ok(json!({ "items": items })),
+            // 分页拉取：默认单页 1000 条，避免命中多的终端一次返回超过客户端响应上限。
+            // 旧客户端不带 limit 参数：保持返回全部数据以兼容旧行为；
+            // 新客户端显式传 limit/offset 时按页返回。
+            let limit: Option<usize> = params
+                .get("limit")
+                .and_then(|value| value.parse::<usize>().ok())
+                .map(|value| value.clamp(1, 5000));
+            let offset = params
+                .get("offset")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            match state
+                .store
+                .agent_reported_state_page(agent_id, limit, offset)
+            {
+                Ok(items) => {
+                    let has_more = limit.is_some_and(|page_size| items.len() >= page_size);
+                    let next_offset = match limit {
+                        Some(page_size) if has_more => Some(offset + page_size),
+                        _ => None,
+                    };
+                    ok(json!({
+                        "items": items,
+                        "offset": offset,
+                        "limit": limit,
+                        "has_more": has_more,
+                        "next_offset": next_offset,
+                    }))
+                }
                 Err(error) => fail(error),
             }
         }
@@ -314,8 +341,12 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
             }
             match state.store.event_hits(&agent_id, &path, 500) {
                 Ok(items) => {
-                    let total = items.len();
-                    ok(json!({ "items": items, "total": total }))
+                    let total = match state.store.event_hits_count(&agent_id, &path) {
+                        Ok(total) => total,
+                        Err(error) => return fail(error),
+                    };
+                    let truncated = (items.len() as u64) < (total as u64);
+                    ok(json!({ "items": items, "total": total, "truncated": truncated }))
                 }
                 Err(error) => fail(error),
             }

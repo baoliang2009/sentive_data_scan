@@ -17,6 +17,7 @@ pub struct WebhookDispatcher {
     config: WebhookConfig,
 }
 
+#[derive(Clone)]
 enum Job {
     Alert {
         hostname: String,
@@ -63,19 +64,47 @@ impl WebhookDispatcher {
     }
 
     pub fn notify_batch(&self, batch: &IncomingBatch) {
+        let mut jobs: Vec<Job> = Vec::new();
         for finding in &batch.findings {
             let severity: Severity = finding.severity.trim().parse().unwrap_or(Severity::Medium);
             if severity < self.config.min_severity {
                 continue;
             }
-            let job = Job::Alert {
+            jobs.push(Job::Alert {
                 hostname: batch.hostname.clone(),
                 username: batch.username.clone(),
                 finding: finding.clone(),
-            };
-            if let Err(TrySendError::Full(_)) = self.tx.try_send(job) {
-                tracing::debug!("Webhook 推送队列已满，已丢弃一条告警");
+            });
+        }
+        // 同一批（同一文件）聚合为一条 Webhook 任务，避免一个含上百处命中的
+        // 文件推送上百条消息；仍取本批最高危的命中作为代表行。
+        let Some(mut representative) = jobs
+            .iter()
+            .max_by(|left, right| {
+                let severity = |job: &Job| -> Severity {
+                    match job {
+                        Job::Alert { finding, .. } => {
+                            finding.severity.trim().parse().unwrap_or(Severity::Medium)
+                        }
+                    }
+                };
+                severity(left).cmp(&severity(right))
+            })
+            .cloned()
+        else {
+            return;
+        };
+        if jobs.len() > 1 {
+            let Job::Alert { finding, .. } = &mut representative;
+            if !finding.snippet.is_empty() {
+                finding.snippet.push(' ');
             }
+            finding
+                .snippet
+                .push_str(&format!("（同一文件共 {} 处命中）", jobs.len()));
+        }
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(representative) {
+            tracing::debug!("Webhook 推送队列已满，已丢弃一条告警");
         }
     }
 

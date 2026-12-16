@@ -21,7 +21,7 @@ use crate::model::{category_label, Severity};
 const COMMAND_TTL_SECS: i64 = 7 * 86_400;
 
 /// 认领后多久允许重新下发（客户端崩溃或回执丢失时的兜底重试）。
-const CLAIM_RETRY_SECS: i64 = 120;
+const CLAIM_RETRY_SECS: i64 = 600;
 
 /// `events` 表的列定义。
 ///
@@ -47,7 +47,8 @@ const EVENTS_COLUMNS: &str = r#"
     snippet       TEXT NOT NULL DEFAULT '',
     match_hash    TEXT NOT NULL DEFAULT '',
     event_time    TEXT NOT NULL DEFAULT '',   -- 客户端本地时间（RFC 3339）
-    received_at   INTEGER NOT NULL,
+    received_at   INTEGER NOT NULL,           -- 首次接收时间（保留期/筛选基准）
+    last_seen_at  INTEGER NOT NULL DEFAULT 0, -- 最近一次收到该命中的时间
     file_deleted  INTEGER NOT NULL DEFAULT 0,
     file_encrypted INTEGER NOT NULL DEFAULT 0,
     -- 同一 (agent, path, rule, match_hash) 重复出现的次数。重复上报只累加，
@@ -58,7 +59,7 @@ const EVENTS_COLUMNS: &str = r#"
 /// 迁移/建表共用的列清单（显式列名：老库补列后物理顺序不可信）。
 const EVENTS_COLUMN_LIST: &str = "id, agent_id, hostname, username, rule_id, rule_name, category, \
      severity, masked, matched, file_name, path, line, column_no, snippet, match_hash, \
-     event_time, received_at, file_deleted, file_encrypted, occurrence_count";
+     event_time, received_at, last_seen_at, file_deleted, file_encrypted, occurrence_count";
 
 fn events_table_sql(name: &str) -> String {
     format!("CREATE TABLE IF NOT EXISTS {name} ({EVENTS_COLUMNS}\n);")
@@ -269,6 +270,15 @@ pub struct EventGroup {
 const SEVERITY_RANK: &str = "CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 \
      WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END";
 
+/// 只保留“当前生命周期”的事件：
+/// - 同一 (agent, path) 存在活跃（未删除）事件时，历史已软删除的行不参与聚合；
+/// - 文件被删除且尚未重新上报时，已删除行仍可见（控制台显示“已删除”）。
+const LIFECYCLE_SQL: &str = "(file_deleted = 0 OR NOT EXISTS ( \
+     SELECT 1 FROM events AS live \
+      WHERE live.agent_id = events.agent_id \
+        AND live.path = events.path \
+        AND live.file_deleted = 0))";
+
 /// 服务端保存的一条告警。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerEvent {
@@ -294,6 +304,9 @@ pub struct ServerEvent {
     /// 同一处命中被重复上报的次数（1 = 首次发现）。
     #[serde(default = "default_occurrence")]
     pub occurrence_count: u64,
+    /// 明细条数被截断（仅保留前 N 条，总命中数更多）。
+    #[serde(default)]
+    pub hits_truncated: bool,
 }
 
 fn default_occurrence() -> u64 {
@@ -466,6 +479,7 @@ impl ServerStore {
             "ALTER TABLE events ADD COLUMN file_deleted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE events ADD COLUMN file_encrypted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE events ADD COLUMN occurrence_count INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE events ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE agent_commands ADD COLUMN payload TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE agent_commands ADD COLUMN claimed_at INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE agent_commands ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0",
@@ -480,6 +494,11 @@ impl ServerStore {
         }
         migrate_legacy_events(&conn)
             .with_context(|| format!("迁移服务端 events 表失败 {}", path.display()))?;
+        // 老库补列后 last_seen_at 是 0，用 received_at 回填。
+        let _ = conn.execute(
+            "UPDATE events SET last_seen_at = received_at WHERE last_seen_at = 0",
+            [],
+        );
         // 重建表会连带 drop 索引，这里幂等重建一次。
         conn.execute_batch(EVENTS_INDEXES)
             .with_context(|| format!("重建服务端索引失败 {}", path.display()))?;
@@ -555,22 +574,25 @@ impl ServerStore {
         {
             let mut update_stmt = tx.prepare(
                 "UPDATE events
-                    SET received_at = ?1,
+                    SET last_seen_at = ?1,
                         occurrence_count = occurrence_count + 1,
-                        severity = ?2,
-                        masked = ?3,
-                        matched = ?4,
-                        snippet = ?5,
-                        line = ?6,
-                        column_no = ?7,
-                        event_time = ?8,
-                        hostname = ?9,
-                        username = ?10,
-                        file_name = ?11
+                        rule_name = ?2,
+                        category = ?3,
+                        severity = ?4,
+                        masked = ?5,
+                        matched = ?6,
+                        snippet = ?7,
+                        line = ?8,
+                        column_no = ?9,
+                        event_time = ?10,
+                        hostname = ?11,
+                        username = ?12,
+                        file_name = ?13,
+                        file_encrypted = 0
                   WHERE id = (
                         SELECT id FROM events
-                         WHERE agent_id = ?12 AND path = ?13 AND rule_id = ?14
-                           AND match_hash = ?15 AND file_deleted = 0
+                         WHERE agent_id = ?14 AND path = ?15 AND rule_id = ?16
+                           AND match_hash = ?17 AND file_deleted = 0
                          ORDER BY id DESC LIMIT 1
                   )",
             )?;
@@ -578,8 +600,8 @@ impl ServerStore {
                 "INSERT OR IGNORE INTO events(
                     agent_id, hostname, username, rule_id, rule_name, category, severity,
                     masked, matched, file_name, path, line, column_no, snippet, match_hash,
-                    event_time, received_at, occurrence_count
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1)",
+                    event_time, received_at, last_seen_at, occurrence_count
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, 1)",
             )?;
             for finding in &batch.findings {
                 let severity = finding
@@ -611,6 +633,8 @@ impl ServerStore {
                 } else {
                     update_stmt.execute(params![
                         now,
+                        finding.rule_name.trim(),
+                        finding.category.trim(),
                         severity.as_str(),
                         masked,
                         matched,
@@ -745,6 +769,10 @@ impl ServerStore {
             "DELETE FROM agent_commands WHERE agent_id = ?1",
             params![agent_id],
         )?;
+        tx.execute(
+            "DELETE FROM file_keys WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
         tx.execute("DELETE FROM agents WHERE id = ?1", params![agent_id])?;
         tx.commit()?;
         Ok(())
@@ -768,9 +796,9 @@ impl ServerStore {
         let mut stmt = conn.prepare(&format!(
             "SELECT id, agent_id, hostname, username, rule_id, rule_name, category, severity,
                     masked, matched, file_name, path, line, column_no, snippet, event_time, received_at, file_deleted, file_encrypted,
-                    occurrence_count
+                    occurrence_count, last_seen_at
              FROM events{where_sql}
-             ORDER BY received_at DESC, id DESC LIMIT ? OFFSET ?"
+             ORDER BY COALESCE(NULLIF(last_seen_at, 0), received_at) DESC, id DESC LIMIT ? OFFSET ?"
         ))?;
         let mut all_args: Vec<Box<dyn rusqlite::ToSql>> = args;
         all_args.push(Box::new(limit as i64));
@@ -788,8 +816,16 @@ impl ServerStore {
     /// 返回的每一行是一个文件：级别取该文件最高危的命中，`rule_count` /
     /// `hit_count` 说明它命中了多少种规则、多少处，明细走 [`Self::event_hits`]。
     /// 这样 100 个手机号也只是 1 行，而不是 100 行。
+    ///
+    /// 默认只统计“当前仍存在”的事件：文件被软删除（`file_deleted = 1`）后
+    /// 同路径重新上报会新增活跃行，旧的历史行不应继续混进计数或当选代表行。
     pub fn event_groups(&self, filter: &EventFilter) -> Result<(Vec<EventGroup>, u64, u64)> {
-        let (where_sql, args) = event_where(filter);
+        let (base_where, args) = event_where(filter);
+        let where_sql = if base_where.is_empty() {
+            format!(" WHERE {LIFECYCLE_SQL}")
+        } else {
+            format!("{base_where} AND {LIFECYCLE_SQL}")
+        };
         let limit = filter.limit.unwrap_or(100).clamp(1, 1000);
         let offset = filter.offset.unwrap_or(0);
         let conn = self.conn()?;
@@ -816,7 +852,7 @@ impl ServerStore {
                            COUNT(*) AS hit_count,
                            COUNT(DISTINCT rule_id) AS rule_count,
                            MIN(received_at) AS first_seen,
-                           MAX(received_at) AS last_seen,
+                           MAX(COALESCE(NULLIF(last_seen_at, 0), received_at)) AS last_seen,
                            SUM(occurrence_count) AS occurrences
                       FROM filtered
                      GROUP BY agent_id, path
@@ -886,22 +922,53 @@ impl ServerStore {
     }
 
     /// 某个终端上某个文件的全部命中明细（用于列表展开）。
+    ///
+    /// 只返回当前活跃（未删除）的命中；文件被删除后，同路径重新上报产生的
+    /// 新事件才是控制台应展示的明细。
     pub fn event_hits(&self, agent_id: &str, path: &str, limit: usize) -> Result<Vec<ServerEvent>> {
+        // 列表只显示最多 2000 条明细（SQLite 单条查询上限），实际命中总数单独
+        // 返回，前端据此提示“仅展示前 N 条”，避免误以为数据丢失。
+        let limit = limit.clamp(1, 2000);
         let conn = self.conn()?;
+        let total: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM events
+                  WHERE agent_id = ?1 AND path = ?2 AND {LIFECYCLE_SQL}"
+            ),
+            params![agent_id.trim(), path],
+            |row| row.get(0),
+        )?;
         let mut stmt = conn.prepare(&format!(
             "SELECT id, agent_id, hostname, username, rule_id, rule_name, category, severity,
                     masked, matched, file_name, path, line, column_no, snippet, event_time, received_at, file_deleted, file_encrypted,
-                    occurrence_count
+                    occurrence_count, last_seen_at
                FROM events
-              WHERE agent_id = ?1 AND path = ?2
+              WHERE agent_id = ?1 AND path = ?2 AND {LIFECYCLE_SQL}
               ORDER BY {SEVERITY_RANK} DESC, line ASC, id ASC
               LIMIT ?3"
         ))?;
-        let rows = stmt.query_map(
-            params![agent_id.trim(), path, limit.clamp(1, 2000) as i64],
-            map_event,
+        let rows = stmt.query_map(params![agent_id.trim(), path, limit as i64], map_event)?;
+        let mut items = rows.collect::<Result<Vec<_>, _>>()?;
+        if items.len() < total.max(0) as usize {
+            if let Some(last) = items.last_mut() {
+                last.hits_truncated = true;
+            }
+        }
+        Ok(items)
+    }
+
+    /// 某个终端上某个文件的全部命中总数（不受 limit 截断，供前端提示）。
+    pub fn event_hits_count(&self, agent_id: &str, path: &str) -> Result<usize> {
+        let conn = self.conn()?;
+        let count: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM events
+                  WHERE agent_id = ?1 AND path = ?2 AND {LIFECYCLE_SQL}"
+            ),
+            params![agent_id.trim(), path],
+            |row| row.get(0),
         )?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        Ok(count.max(0) as usize)
     }
 
     /// 总体概览：事件数、按级别分布、按类型分布、Agent 数。
@@ -1145,6 +1212,15 @@ impl ServerStore {
         ) {
             tracing::warn!(error = %error, "清理历史远程指令失败");
         }
+        // 清理已删除终端的孤立托管密钥。不按 updated_at 清理：长期加密
+        // 的文件仍需要原密钥才能解密，不能因保留期到了就丢密钥。
+        if let Err(error) = tx.execute(
+            "DELETE FROM file_keys
+              WHERE agent_id NOT IN (SELECT id FROM agents)",
+            [],
+        ) {
+            tracing::warn!(error = %error, "清理历史文件密钥失败");
+        }
         tx.commit()?;
 
         Ok(PurgeReport {
@@ -1190,43 +1266,76 @@ impl ServerStore {
             anyhow::bail!("该文件尚未加密，无需解密");
         }
 
-        let existing: Option<(i64, String, i64, i64)> = tx
+        // 同一终端的同一个目标文件只允许存在一个未完成的文件操作指令。
+        // 否则加密与删除可能同时挂起：删除先执行会报成功（文件已不在），
+        // 但加密出来的 .dsenc 密文仍会留在磁盘上；加密先执行再删除时
+        // 删除指令会因原明文不存在而“成功”但密文未清理。
+        let conflicting: Option<(i64, String, String, i64, i64)> = tx
             .query_row(
-                "SELECT id, payload, created_at, updated_at FROM agent_commands
-                 WHERE agent_id = ?1 AND action = ?2 AND target_path = ?3 AND status = 'pending'
+                "SELECT id, action, payload, created_at, updated_at FROM agent_commands
+                 WHERE agent_id = ?1 AND target_path = ?2 AND status = 'pending'
+                   AND action IN ('delete_file', 'encrypt_file', 'decrypt_file')
                  LIMIT 1",
-                params![agent_id, action, target_path],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                params![agent_id, target_path],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?;
-        if let Some((id, payload, created_at, updated_at)) = existing {
-            tx.commit()?;
-            return Ok(AgentCommand {
-                id,
-                agent_id,
-                action: action.to_string(),
-                target_path,
-                payload,
-                status: "pending".to_string(),
-                message: String::new(),
-                created_at,
-                updated_at,
-            });
+        if let Some((id, existing_action, payload, created_at, updated_at)) = conflicting {
+            if existing_action == action {
+                tx.commit()?;
+                return Ok(AgentCommand {
+                    id,
+                    agent_id,
+                    action: action.to_string(),
+                    target_path,
+                    payload,
+                    status: "pending".to_string(),
+                    message: String::new(),
+                    created_at,
+                    updated_at,
+                });
+            }
+            anyhow::bail!(
+                "该文件已有待执行的 {} 指令，请等待其完成后再操作",
+                existing_action
+            );
         }
 
         let now = crate::util::now_ts();
         let payload = match action {
             "encrypt_file" => {
-                let key_b64 = crate::crypto::generate_key_b64();
-                tx.execute(
-                    "INSERT INTO file_keys(agent_id, path, key_b64, updated_at)
-                     VALUES(?1, ?2, ?3, ?4)
-                     ON CONFLICT(agent_id, path) DO UPDATE SET
-                        key_b64 = excluded.key_b64,
-                        updated_at = excluded.updated_at",
-                    params![agent_id, target_path, key_b64, now],
-                )?;
-                key_b64
+                // 同一终端+路径若已有托管密钥则复用：重复下发加密指令（或回执
+                // 丢失后的重试）不能生成新密钥覆盖旧值，否则旧的 .dsenc 永远解不开。
+                let existing_key: Option<String> = tx
+                    .query_row(
+                        "SELECT key_b64 FROM file_keys WHERE agent_id = ?1 AND path = ?2",
+                        params![agent_id, target_path],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match existing_key {
+                    Some(key) => key,
+                    None => {
+                        let key_b64 = crate::crypto::generate_key_b64();
+                        tx.execute(
+                            "INSERT INTO file_keys(agent_id, path, key_b64, updated_at)
+                             VALUES(?1, ?2, ?3, ?4)
+                             ON CONFLICT(agent_id, path) DO UPDATE SET
+                                key_b64 = excluded.key_b64,
+                                updated_at = excluded.updated_at",
+                            params![agent_id, target_path, key_b64, now],
+                        )?;
+                        key_b64
+                    }
+                }
             }
             "decrypt_file" => tx
                 .query_row(
@@ -1275,10 +1384,13 @@ impl ServerStore {
         if exists.is_none() {
             anyhow::bail!("终端 {agent_id} 不存在");
         }
+        // 同类 pending 指令去重：按 (id DESC) 取最近一条，避免历史多条
+        // pending 同时存在时反复返回最旧那条。
         let existing: Option<(i64, i64, i64)> = tx
             .query_row(
                 "SELECT id, created_at, updated_at FROM agent_commands
                  WHERE agent_id = ?1 AND action = ?2 AND status = 'pending'
+                 ORDER BY id DESC
                  LIMIT 1",
                 params![agent_id, action],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -1344,15 +1456,27 @@ impl ServerStore {
     }
 
     /// 查询某终端在服务端已上报且未标记删除的文件状态，供客户端启动时同步防重传。
-    pub fn agent_reported_state(&self, agent_id: &str) -> Result<Vec<AgentReportedItem>> {
+    ///
+    /// 支持分页：`limit` 为单页条数（含 0 表示不限制），`offset` 为偏移。
+    /// 命中数量大的终端一次全量返回会超过客户端 8 MiB 响应上限，导致还原
+    /// 防重传彻底失效，因此提供游标分页。
+    pub fn agent_reported_state_page(
+        &self,
+        agent_id: &str,
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Vec<AgentReportedItem>> {
         let conn = self.conn()?;
+        let limit = limit.map(|value| value.clamp(1, 5000) as i64).unwrap_or(-1);
+        let offset = offset.min(i64::MAX as usize) as i64;
         let mut stmt = conn.prepare(
             "SELECT path, rule_id, match_hash
              FROM events
              WHERE agent_id = ?1 AND file_deleted = 0 AND path != ''
-             ORDER BY id DESC",
+             ORDER BY id ASC
+             LIMIT ?2 OFFSET ?3",
         )?;
-        let rows = stmt.query_map(params![agent_id.trim()], |row| {
+        let rows = stmt.query_map(params![agent_id.trim(), limit, offset], |row| {
             Ok(AgentReportedItem {
                 path: row.get(0)?,
                 rule_id: row.get(1)?,
@@ -1362,7 +1486,15 @@ impl ServerStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// 兼容旧调用：返回该终端全部已上报状态（无分页）。
+    pub fn agent_reported_state(&self, agent_id: &str) -> Result<Vec<AgentReportedItem>> {
+        self.agent_reported_state_page(agent_id, None, 0)
+    }
+
     /// 客户端回传指令执行结果；若删除成功则将该终端对应路径的告警标记为已删除。
+    ///
+    /// 终态（`done`/`failed`）不可被后到的回执覆盖；但 `done` 的指令若因
+    /// 客户端回执丢失被重新下发，兼容处理见 [`Self::pending_commands_for_agent`]。
     pub fn ack_command(
         &self,
         agent_id: &str,
@@ -1376,14 +1508,14 @@ impl ServerStore {
         };
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let target: Option<(String, String, String)> = tx
+        let target: Option<(String, String, String, i64)> = tx
             .query_row(
-                "SELECT action, target_path, status FROM agent_commands WHERE id = ?1 AND agent_id = ?2",
+                "SELECT action, target_path, status, created_at FROM agent_commands WHERE id = ?1 AND agent_id = ?2",
                 params![command_id, agent_id.trim()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let Some((action, target_path, current_status)) = target else {
+        let Some((action, target_path, current_status, created_at)) = target else {
             tx.commit()?;
             return Ok(());
         };
@@ -1409,22 +1541,25 @@ impl ServerStore {
             return Ok(());
         }
         if status == "done" {
+            // 文件状态按路径匹配；只更新当前未删除的活跃行，避免误伤历史
+            // 已删除记录（同路径后来重新上报产生的新行）。
+            let _ = created_at;
             match action.as_str() {
                 "delete_file" => {
                     tx.execute(
-                        "UPDATE events SET file_deleted = 1 WHERE agent_id = ?1 AND path = ?2",
+                        "UPDATE events SET file_deleted = 1 WHERE agent_id = ?1 AND path = ?2 AND file_deleted = 0",
                         params![agent_id.trim(), target_path],
                     )?;
                 }
                 "encrypt_file" => {
                     tx.execute(
-                        "UPDATE events SET file_encrypted = 1 WHERE agent_id = ?1 AND path = ?2",
+                        "UPDATE events SET file_encrypted = 1 WHERE agent_id = ?1 AND path = ?2 AND file_deleted = 0",
                         params![agent_id.trim(), target_path],
                     )?;
                 }
                 "decrypt_file" => {
                     tx.execute(
-                        "UPDATE events SET file_encrypted = 0 WHERE agent_id = ?1 AND path = ?2",
+                        "UPDATE events SET file_encrypted = 0 WHERE agent_id = ?1 AND path = ?2 AND file_deleted = 0",
                         params![agent_id.trim(), target_path],
                     )?;
                 }
@@ -1684,6 +1819,7 @@ fn map_event(row: &Row<'_>) -> rusqlite::Result<ServerEvent> {
         file_deleted: row.get::<_, i64>(17).unwrap_or(0) != 0,
         file_encrypted: row.get::<_, i64>(18).unwrap_or(0) != 0,
         occurrence_count: row.get::<_, i64>(19).unwrap_or(1).max(1) as u64,
+        hits_truncated: false,
     })
 }
 

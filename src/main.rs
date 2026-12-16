@@ -111,14 +111,34 @@ fn run(cli: Cli) -> Result<()> {
                 .ok()
                 .flatten()
                 .or_else(|| data_sentinel::sync::load_cached(&store));
-            let effective_config = match &bundle {
+            let (effective_config, rules) = match &bundle {
                 Some(b) => {
-                    let _ = data_sentinel::sync::save_cached(&store, b);
-                    data_sentinel::sync::apply_bundle(&config, b)
+                    let merged = data_sentinel::sync::apply_bundle(&config, b);
+                    match RuleSet::build(&merged.rules).and_then(|rules| {
+                        data_sentinel::scan::validate_scan_config(&merged)?;
+                        Ok(rules)
+                    }) {
+                        Ok(rules) => {
+                            // 只有编译/应用成功才覆盖本地缓存，坏策略不能冲掉上一版。
+                            let _ = data_sentinel::sync::save_cached(&store, b);
+                            (merged, rules)
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %error,
+                                revision = b.revision,
+                                "服务端策略无法编译，本次扫描沿用本地配置"
+                            );
+                            let rules = RuleSet::build(&config.rules)?;
+                            (config.clone(), rules)
+                        }
+                    }
                 }
-                None => config.clone(),
+                None => {
+                    let rules = RuleSet::build(&config.rules)?;
+                    (config.clone(), rules)
+                }
             };
-            let rules = RuleSet::build(&effective_config.rules)?;
             let scanner = Scanner::new(Arc::new(effective_config.clone()), store, rules)?;
             let roots = resolve_scan_roots(&effective_config, &args);
             let summary = scanner.scan_roots(&roots, args.force);

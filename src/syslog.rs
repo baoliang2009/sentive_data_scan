@@ -25,32 +25,38 @@ use crate::config::{SyslogConfig, SyslogServerConfig};
 use crate::identity::Identity;
 use crate::model::{Finding, Severity};
 
-/// 单条报文上限。RFC 5424 要求至少支持 2048 字节；这里放宽到 8 KiB，
-/// 超出后截断 MSG 而不是静默丢弃整条记录。
+/// 单条报文上限（客户端侧）。服务端默认 `max_message_bytes = 64 KiB`，
+/// 这里取 60 KiB 留出余量。
+///
+/// 报文必须是**完整合法 JSON**：超过上限时按实际序列化体积拆片，绝不截断，
+/// 否则服务端整批解析失败、客户端却把命中的已上报记账写错。
 const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 
-/// 批量报文的 JSON 体积上限（留出 RFC 5424 头部的余量）。
-///
-/// 超过就按体积切分成多条报文：截断会破坏 JSON，导致服务端整批解析失败。
-const MAX_BATCH_BODY_BYTES: usize = 6 * 1024;
+/// RFC 5424 头部 + structured-data 预留余量（按最坏情况估算）。
+const MAX_WRAP_OVERHEAD_BYTES: usize = 256;
 
-/// 按估算体积把命中切成若干片，保证单片报文不超过 [`MAX_MESSAGE_BYTES`]。
-fn split_by_size(findings: &[Finding], limit: usize) -> Vec<&[Finding]> {
-    let mut chunks: Vec<&[Finding]> = Vec::new();
-    let mut start = 0usize;
-    let mut bytes = 0usize;
-    for (index, finding) in findings.iter().enumerate() {
-        // 固定字段约 320B，加上三个变长字段的粗略体积。
-        let size = 320 + finding.rule_name.len() + finding.masked.len() + finding.snippet.len();
-        if index > start && bytes + size > limit {
-            chunks.push(&findings[start..index]);
-            start = index;
-            bytes = 0;
+/// 批量报文的 JSON 体积上限。
+const MAX_BATCH_BODY_BYTES: usize = MAX_MESSAGE_BYTES - MAX_WRAP_OVERHEAD_BYTES;
+
+/// 按**实际序列化后的 JSON 字节数**把命中切成若干片，保证每条报文都是完整
+/// 合法 JSON，不触发服务端解析失败。
+fn split_by_size(payloads: &[serde_json::Value], limit: usize) -> Vec<Vec<usize>> {
+    let mut chunks: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_bytes = 0usize;
+    for (index, payload) in payloads.iter().enumerate() {
+        let size = serde_json::to_vec(payload)
+            .map(|v| v.len() + 1)
+            .unwrap_or(limit);
+        if !current.is_empty() && current_bytes + size > limit {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
         }
-        bytes += size;
+        current.push(index);
+        current_bytes += size;
     }
-    if start < findings.len() {
-        chunks.push(&findings[start..]);
+    if !current.is_empty() {
+        chunks.push(current);
     }
     chunks
 }
@@ -260,19 +266,57 @@ impl SyslogSender {
         let mut failed = 0usize;
         let mut warned = false;
         let mut acked: Vec<(String, String)> = Vec::new();
-        for chunk in split_by_size(findings, MAX_BATCH_BODY_BYTES) {
-            let message = self.format_batch_message(path, chunk);
+        let payloads: Vec<serde_json::Value> = findings
+            .iter()
+            .map(|finding| self.finding_payload(path, finding))
+            .collect();
+        // 顶层还会重复一份代表性命中字段（与单条 payload 同量级），
+        // 从分片预算里预留出来，保证拼出的整条报文不会超过上限。
+        let largest_item = payloads
+            .iter()
+            .map(|payload| {
+                serde_json::to_vec(payload)
+                    .map(|v| v.len() + 1)
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
+        let chunk_budget = MAX_BATCH_BODY_BYTES
+            .saturating_sub(largest_item)
+            .max(MAX_BATCH_BODY_BYTES / 2);
+        for chunk in split_by_size(&payloads, chunk_budget) {
+            let chunk_findings: Vec<Finding> =
+                chunk.iter().map(|&index| findings[index].clone()).collect();
+            let chunk_payloads: Vec<serde_json::Value> =
+                chunk.iter().map(|&index| payloads[index].clone()).collect();
+            let message =
+                self.format_batch_message_with_items(path, &chunk_findings, chunk_payloads);
+            if message.len() > MAX_MESSAGE_BYTES {
+                // 单条命中本身就超过报文上限：不能截断（截断后 JSON 非法，
+                // 服务端会拒绝整批），也不能记为已上报。记录失败等待人工/调优。
+                failed += chunk_findings.len();
+                if !warned {
+                    tracing::warn!(
+                        path = %path.display(),
+                        bytes = message.len(),
+                        limit = MAX_MESSAGE_BYTES,
+                        "单条命中报文超过大小上限，无法打包发送（请缩短 context_chars/snippet）"
+                    );
+                    warned = true;
+                }
+                continue;
+            }
             match self.send_one(&mut transport, &target, message.as_bytes(), timeout) {
                 Ok(()) => {
-                    sent += chunk.len();
+                    sent += chunk_findings.len();
                     acked.extend(
-                        chunk
+                        chunk_findings
                             .iter()
                             .map(|finding| (finding.rule_id.clone(), finding.match_hash.clone())),
                     );
                 }
                 Err(error) => {
-                    failed += chunk.len();
+                    failed += chunk_findings.len();
                     // 同一批里只需要提示一次，避免刷屏。
                     if !warned {
                         tracing::warn!(
@@ -329,7 +373,16 @@ impl SyslogSender {
         payload: &[u8],
         timeout: Duration,
     ) -> Result<()> {
-        let mut payload = truncate_bytes(payload, MAX_MESSAGE_BYTES);
+        // 报文在打包阶段已经保证不超过 MAX_MESSAGE_BYTES；这里只做防御性
+        // 检查，绝不静默截断（截断会破坏 JSON）。
+        if payload.len() > MAX_MESSAGE_BYTES {
+            bail!(
+                "syslog 报文超过大小上限：{} 字节 > {} 字节",
+                payload.len(),
+                MAX_MESSAGE_BYTES
+            );
+        }
+        let mut payload = payload.to_vec();
         let protocol = target.protocol.to_ascii_lowercase();
         // TCP 采用 RFC 6587 的 non-transparent framing（换行分隔），
         // 这样 `nc` / rsyslog / 我们的接收端都能按行切分。
@@ -434,7 +487,21 @@ impl SyslogSender {
     ///
     /// 顶层字段仍是最高危那条，兼容只解析单条字段的 rsyslog/SIEM 采集；
     /// 额外带 `findings` 数组，服务端按数组逐条入库。
+    #[cfg(test)]
     fn format_batch_message(&self, path: &Path, findings: &[Finding]) -> String {
+        let items: Vec<serde_json::Value> = findings
+            .iter()
+            .map(|finding| self.finding_payload(path, finding))
+            .collect();
+        self.format_batch_message_with_items(path, findings, items)
+    }
+
+    fn format_batch_message_with_items(
+        &self,
+        path: &Path,
+        findings: &[Finding],
+        items: Vec<serde_json::Value>,
+    ) -> String {
         let representative = findings
             .iter()
             .max_by(|left, right| {
@@ -444,10 +511,6 @@ impl SyslogSender {
                     .then_with(|| right.line.cmp(&left.line))
             })
             .expect("批次非空");
-        let items: Vec<serde_json::Value> = findings
-            .iter()
-            .map(|finding| self.finding_payload(path, finding))
-            .collect();
         let mut payload = self.finding_payload(path, representative);
         payload["event"] = json!("findings");
         payload["findings"] = json!(items);
@@ -542,6 +605,7 @@ fn connect_tcp(server: &str, timeout: Duration) -> Result<TcpStream> {
 }
 
 /// 按字节安全截断（避免切断 UTF-8 序列）。
+#[cfg(test)]
 fn truncate_bytes(payload: &[u8], limit: usize) -> Vec<u8> {
     if payload.len() <= limit {
         return payload.to_vec();

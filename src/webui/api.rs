@@ -584,6 +584,10 @@ fn run_scan_batch(
     }
 
     let summary = scanner.scan_roots(&roots, force);
+    // 控制台手动扫描/定时扫描同样需要等待外发队列排空，避免刚扫到的命中
+    // 因进程未退出而丢在队列里；补传未上报命中也在扫描结束后触发。
+    scanner.flush_syslog();
+    scanner.replay_unreported();
     let value = serde_json::to_value(&summary).context("序列化扫描结果失败")?;
     let labels: Vec<String> = roots
         .iter()
@@ -882,10 +886,12 @@ fn server_sync_now(ctx: &AppContext) -> Response {
             let effective = crate::sync::apply_bundle(&config, &bundle);
             // 与后台监控保持一致：规则编译不通过就不落缓存、不上报版本。
             // 否则坏策略会被缓存下来，且服务端会显示「该终端已同步」。
-            if let Err(error) = crate::rules::RuleSet::build(&effective.rules) {
+            if let Err(error) = crate::rules::RuleSet::build(&effective.rules)
+                .and_then(|_| crate::scan::validate_scan_config(&effective))
+            {
                 return error_response(
                     400,
-                    format!("服务端下发的规则无法编译，已拒绝应用：{error:#}"),
+                    format!("服务端下发的规则或策略无法应用，已拒绝应用：{error:#}"),
                 );
             }
             let _ = crate::sync::save_cached(&store, &bundle);

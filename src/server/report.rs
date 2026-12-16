@@ -175,6 +175,7 @@ mod tests {
             file_deleted: false,
             file_encrypted: false,
             occurrence_count: 1,
+            hits_truncated: false,
         }
     }
 

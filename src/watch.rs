@@ -160,12 +160,28 @@ fn run_loop(
     let mut current_bundle = crate::sync::load_cached(&store);
     match crate::sync::fetch_policy(&base_config) {
         Ok(Some(bundle)) => {
-            if current_bundle.as_ref() != Some(&bundle) {
-                if let Err(error) = crate::sync::save_cached(&store, &bundle) {
-                    tracing::warn!(error = %error, "缓存服务端策略失败");
+            // 先校验新策略能否在当前客户端编译/应用，成功后才覆盖本地缓存；
+            // 否则一个当前版本不认识的坏版本会把上一版可用缓存冲掉。
+            let candidate = crate::sync::apply_bundle(&base_config, &bundle);
+            let usable = crate::rules::RuleSet::build(&candidate.rules)
+                .and_then(|_| crate::scan::validate_scan_config(&candidate));
+            match usable {
+                Ok(()) => {
+                    if current_bundle.as_ref() != Some(&bundle) {
+                        if let Err(error) = crate::sync::save_cached(&store, &bundle) {
+                            tracing::warn!(error = %error, "缓存服务端策略失败");
+                        }
+                    }
+                    current_bundle = Some(bundle);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        revision = bundle.revision,
+                        "服务端策略无法应用，沿用本地缓存/配置（不覆盖已缓存策略）"
+                    );
                 }
             }
-            current_bundle = Some(bundle);
         }
         Ok(None) => {}
         Err(error) => {
@@ -173,6 +189,8 @@ fn run_loop(
         }
     }
 
+    // 启动扫描前先把启动阶段拿到的策略拉取结果落缓存（若可用），
+    // 后续失败时仍能用上一版缓存兜底。
     let mut active_config = if let Some(bundle) = &current_bundle {
         let merged = Arc::new(crate::sync::apply_bundle(&base_config, bundle));
         // 缓存里的策略可能来自更新版本的服务端（例如客户端不认识某个校验器）。
@@ -200,6 +218,7 @@ fn run_loop(
     } else {
         Arc::clone(&base_config)
     };
+    let mut notifier = notifier;
 
     let mut scan_roots = active_config.effective_roots();
     let mut watch_roots = canonical_watch_roots(&active_config);
@@ -273,8 +292,8 @@ fn run_loop(
     scanner.heartbeat();
     scanner.replay_unreported();
 
-    let debounce = Duration::from_millis(active_config.watch.debounce_ms.max(200));
-    let max_pending = active_config.watch.max_pending.max(100);
+    let mut debounce = Duration::from_millis(active_config.watch.debounce_ms.max(200));
+    let mut max_pending = active_config.watch.max_pending.max(100);
     let mut interval = scan_interval(&active_config);
     let mut sync_interval = Duration::from_secs(base_config.server.sync_interval_secs.max(5));
     let mut cmd_interval = Duration::from_secs(base_config.server.sync_interval_secs.clamp(5, 10));
@@ -294,6 +313,9 @@ fn run_loop(
             match receiver.recv_timeout(Duration::from_millis(200)) {
                 Ok(Ok(event)) => {
                     handle_event(event, &scanner, &mut pending);
+                    // 监听器回调线程发来的事件在 mpsc 队列传输中可能会合并，
+                    // 这里在收到事件时立即把该路径加入 pending；目录删除等
+                    // 场景由 handle_event 递归清理（见下）。
                 }
                 Ok(Err(error)) => {
                     tracing::warn!(error = %error, "文件系统监听出错");
@@ -371,6 +393,10 @@ fn run_loop(
                             active_config = merged;
                             scan_roots = active_config.effective_roots();
                             interval = scan_interval(&active_config);
+                            debounce =
+                                Duration::from_millis(active_config.watch.debounce_ms.max(200));
+                            max_pending = active_config.watch.max_pending.max(100);
+                            notifier = Notifier::new(&active_config.notify);
                             let next_watch_roots = canonical_watch_roots(&active_config);
                             sync_watcher(
                                 active_config.watch.enabled,
@@ -382,6 +408,17 @@ fn run_loop(
                                 &scanner,
                                 &mut pending,
                             );
+                            // 本地配置（扫描目录/白名单/定时策略）变化后立即对账一次，
+                            // 避免等待下一个定时周期才生效。
+                            if !scan_roots.is_empty() {
+                                spawn_background_scan(
+                                    Arc::clone(&scanner),
+                                    scan_roots.clone(),
+                                    "配置更新扫描",
+                                    Arc::clone(&full_scan_running),
+                                );
+                                last_full_scan = Instant::now();
+                            }
                         }
                         // 配置刚更新，立即触发一次策略拉取
                         last_sync = Instant::now() - sync_interval;
@@ -526,14 +563,49 @@ fn run_loop(
     Ok(())
 }
 
+/// 路径前缀（带分隔符），用于匹配目录下的全部台账记录。
+fn path_to_prefix_string(path: &std::path::Path) -> String {
+    let mut prefix = path.to_string_lossy().into_owned();
+    if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
+        prefix.push(std::path::MAIN_SEPARATOR);
+    }
+    prefix
+}
+
 fn handle_event(event: Event, scanner: &Scanner, pending: &mut HashMap<PathBuf, Instant>) {
     match event.kind {
         EventKind::Remove(_) => {
-            for path in event.paths {
-                pending.remove(&path);
-                if scanner.is_internal_path(&path) {
+            for path in &event.paths {
+                pending.remove(path);
+            }
+            // 目录被删除时平台可能只给出目录路径本身；把该目录下所有已知
+            // 文件的台账（及上报记录）一并清理，避免旧命中残留到下一次
+            // 全量对账（默认 24 小时）。
+            let mut removals: Vec<PathBuf> = Vec::new();
+            let known = scanner.store.file_states().unwrap_or_default();
+            for path in &event.paths {
+                if scanner.is_internal_path(path) {
                     continue;
                 }
+                removals.push(path.clone());
+                // 目录被删除后 path 已不存在，只能根据台账反查：如果 path 本身
+                // 不是某个已登记文件，就按目录前缀清理其下所有已知文件。
+                let exact_key = crate::util::path_to_key(path);
+                let is_known_file = known.contains_key(&exact_key);
+                if !is_known_file {
+                    let prefix = path_to_prefix_string(path);
+                    if !prefix.is_empty() {
+                        for key in known.keys() {
+                            if key == &prefix || key.starts_with(&prefix) {
+                                removals.push(PathBuf::from(key));
+                            }
+                        }
+                    }
+                }
+            }
+            removals.sort();
+            removals.dedup();
+            for path in removals {
                 if let Err(error) = scanner.store.remove_file(&path) {
                     tracing::debug!(path = %path.display(), error = %error, "清理已删除文件记录失败");
                 }
@@ -543,10 +615,10 @@ fn handle_event(event: Event, scanner: &Scanner, pending: &mut HashMap<PathBuf, 
         | EventKind::Modify(ModifyKind::Data(_))
         | EventKind::Modify(ModifyKind::Name(_))
         | EventKind::Modify(ModifyKind::Any) => {
-            for path in event.paths {
+            for path in &event.paths {
                 if path.is_dir() {
-                    if !scanner.is_internal_path(&path) {
-                        for entry in walkdir::WalkDir::new(&path)
+                    if !scanner.is_internal_path(path) {
+                        for entry in walkdir::WalkDir::new(path)
                             .follow_links(false)
                             .max_depth(8)
                             .into_iter()
@@ -560,10 +632,17 @@ fn handle_event(event: Event, scanner: &Scanner, pending: &mut HashMap<PathBuf, 
                     }
                     continue;
                 }
-                if !scanner.is_watched_path(&path) {
+                if !scanner.is_watched_path(path) {
                     continue;
                 }
-                pending.insert(path, Instant::now());
+                pending.insert(path.clone(), Instant::now());
+            }
+            // 跨目录重命名时平台可能只给新路径或给出已不存在的旧路径；
+            // 清理不存在路径对应的台账，避免旧路径命中残留到全量对账。
+            for path in &event.paths {
+                if !path.exists() && !scanner.is_internal_path(path) && !path.is_dir() {
+                    let _ = scanner.store.remove_file(path);
+                }
             }
         }
         _ => {}

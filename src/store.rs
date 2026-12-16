@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS findings (
     masked        TEXT NOT NULL,
     match_hash    TEXT NOT NULL,
     line          INTEGER NOT NULL,
+    column_no     INTEGER NOT NULL DEFAULT 1,
     snippet       TEXT NOT NULL,
     raw_match     TEXT,
     detected_at   INTEGER NOT NULL,
@@ -69,6 +70,24 @@ CREATE TABLE IF NOT EXISTS reported_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_reported_path ON reported_events(path);
+
+-- 服务端下发的远程加密记录：文件被加密后原明文删除，仍需记住这个路径
+-- 以便后续按原路径解密/删除（即使扫描目录策略已变化）。
+CREATE TABLE IF NOT EXISTS encrypted_files (
+    path         TEXT PRIMARY KEY,
+    enc_path     TEXT NOT NULL,
+    mode         INTEGER NOT NULL DEFAULT 0,
+    encrypted_at INTEGER NOT NULL
+);
+
+-- 待回传的远程指令执行结果：ACK 网络失败时持久化，下一轮轮询重试，
+-- 避免服务端 120 秒后重发指令、客户端重复执行导致状态错乱。
+CREATE TABLE IF NOT EXISTS pending_acks (
+    command_id  INTEGER PRIMARY KEY,
+    status      TEXT NOT NULL,
+    message     TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL
+);
 "#;
 
 #[derive(Debug, Clone, Copy)]
@@ -128,6 +147,16 @@ impl Store {
              ON CONFLICT(key) DO NOTHING",
             [],
         )?;
+        // 旧库补列：保留命中列号，补传时位置信息不再丢失。
+        if let Err(error) = conn.execute(
+            "ALTER TABLE findings ADD COLUMN column_no INTEGER NOT NULL DEFAULT 1",
+            [],
+        ) {
+            if !error.to_string().contains("duplicate column name") {
+                return Err(error)
+                    .with_context(|| format!("迁移客户端数据库失败 {}", path.display()));
+            }
+        }
         let _ = secure_file(path);
         Ok(Self {
             conn: Mutex::new(conn),
@@ -276,16 +305,21 @@ impl Store {
         // result. Taking the write lock up front lets busy_timeout serialize us.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let mut existing: HashMap<String, bool> = HashMap::new();
+        let mut existing: HashMap<(String, String), bool> = HashMap::new();
         {
-            let mut stmt =
-                tx.prepare("SELECT match_hash, acknowledged FROM findings WHERE path = ?1")?;
+            let mut stmt = tx.prepare(
+                "SELECT rule_id, match_hash, acknowledged FROM findings WHERE path = ?1",
+            )?;
             let rows = stmt.query_map(params![key], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                ))
             })?;
             for row in rows {
-                let (hash, acknowledged) = row?;
-                existing.insert(hash, acknowledged);
+                let (rule_id, hash, acknowledged) = row?;
+                existing.insert((rule_id, hash), acknowledged);
             }
         }
 
@@ -304,12 +338,13 @@ impl Store {
         let mut insert = tx.prepare(
             "INSERT OR IGNORE INTO findings(
                 path, rule_id, rule_name, category, severity, masked, match_hash,
-                line, snippet, raw_match, detected_at, acknowledged
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                line, column_no, snippet, raw_match, detected_at, acknowledged
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?;
         for finding in findings {
-            let is_new = !existing.contains_key(&finding.match_hash);
-            let acknowledged = existing.get(&finding.match_hash).copied().unwrap_or(false);
+            let finding_key = (finding.rule_id.clone(), finding.match_hash.clone());
+            let is_new = !existing.contains_key(&finding_key);
+            let acknowledged = existing.get(&finding_key).copied().unwrap_or(false);
             insert.execute(params![
                 key,
                 finding.rule_id,
@@ -319,6 +354,7 @@ impl Store {
                 finding.masked,
                 finding.match_hash,
                 finding.line as i64,
+                finding.column as i64,
                 finding.snippet,
                 finding.raw,
                 now,
@@ -344,7 +380,130 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM files WHERE path = ?1", params![key])?;
         tx.execute("DELETE FROM findings WHERE path = ?1", params![key])?;
+        // 文件已删除/被清理：同步清掉“已上报”记录，否则同一路径以后重新
+        // 出现相同的敏感值会被误判为已上报而永远不再推送。
+        tx.execute("DELETE FROM reported_events WHERE path = ?1", params![key])?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// 只移除本地文件台账与命中记录，**保留** `reported_events`。
+    ///
+    /// 用于远程加密：文件并未消失（变为 .dsenc），解密还原后不应把同一份
+    /// 内容当成新告警重新上报；真正的删除才清空上报记录。
+    pub fn remove_local_records(&self, path: &Path) -> Result<()> {
+        let key = path_to_key(path);
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM files WHERE path = ?1", params![key])?;
+        tx.execute("DELETE FROM findings WHERE path = ?1", params![key])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 清空某路径的已上报记录（文件被删除前调用；路径重新出现时应重新上报）。
+    pub fn clear_reported(&self, path: &Path) -> Result<()> {
+        let key = path_to_key(path);
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM reported_events WHERE path = ?1", params![key])?;
+        if let Ok(canonical) = dunce::canonicalize(path) {
+            let canonical_key = path_to_key(&canonical);
+            if canonical_key != key {
+                conn.execute(
+                    "DELETE FROM reported_events WHERE path = ?1",
+                    params![canonical_key],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 记录一个已被加密的文件（原明文路径 -> 密文路径与权限位），供后续解密/删除。
+    pub fn record_encrypted_file(&self, path: &Path, enc_path: &Path, mode: u32) -> Result<()> {
+        let key = path_to_key(path);
+        let enc_key = path_to_key(enc_path);
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO encrypted_files(path, enc_path, mode, encrypted_at)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(path) DO UPDATE SET
+                enc_path = excluded.enc_path,
+                mode = excluded.mode,
+                encrypted_at = excluded.encrypted_at",
+            params![key, enc_key, mode as i64, now_ts()],
+        )?;
+        Ok(())
+    }
+
+    /// 查询加密记录的密文路径与原始权限位。
+    pub fn encrypted_file_record(&self, path: &Path) -> Result<Option<(PathBuf, u32)>> {
+        let key = path_to_key(path);
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                "SELECT enc_path, mode FROM encrypted_files WHERE path = ?1",
+                params![key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as u32,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(|(enc, mode)| (PathBuf::from(enc), mode)))
+    }
+
+    /// 移除加密记录（解密还原或删除密文后调用）。
+    pub fn remove_encrypted_file(&self, path: &Path) -> Result<()> {
+        let key = path_to_key(path);
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM encrypted_files WHERE path = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// 持久化一条待重试的指令回执（ACK 网络失败时调用）。
+    pub fn queue_pending_ack(&self, command_id: i64, status: &str, message: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO pending_acks(command_id, status, message, created_at)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(command_id) DO UPDATE SET
+                status = excluded.status,
+                message = excluded.message,
+                created_at = excluded.created_at",
+            params![command_id, status, message, now_ts()],
+        )?;
+        Ok(())
+    }
+
+    /// 取出所有待重试的指令回执，按创建时间升序。
+    pub fn pending_acks(&self) -> Result<Vec<(i64, String, String)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT command_id, status, message FROM pending_acks ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 某条指令回执已成功送达，移除本地待重试记录。
+    pub fn clear_pending_ack(&self, command_id: i64) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM pending_acks WHERE command_id = ?1",
+            params![command_id],
+        )?;
         Ok(())
     }
 
@@ -718,6 +877,31 @@ impl Store {
                 reported_at = excluded.reported_at",
             params![dedupe_key, key, rule_id, match_hash, target, now_ts()],
         )?;
+        // 兼容旧路径键：扫描/校验可能使用规范化路径或原始路径，两种键都记上，
+        // 避免下次扫描因路径形式不同而重复上报。
+        if let Ok(canonical) = dunce::canonicalize(Path::new(&key)) {
+            let canonical_key = path_to_key(&canonical);
+            if canonical_key != key {
+                let canonical_dedupe =
+                    crate::util::sha256_hex_str(&format!("{canonical_key}|{rule_id}|{match_hash}"));
+                let _ = conn.execute(
+                    "INSERT INTO reported_events(dedupe_key, path, rule_id, match_hash, target, status, reported_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 'sent', ?6)
+                     ON CONFLICT(dedupe_key) DO UPDATE SET
+                        target = excluded.target,
+                        status = 'sent',
+                        reported_at = excluded.reported_at",
+                    params![
+                        canonical_dedupe,
+                        canonical_key,
+                        rule_id,
+                        match_hash,
+                        target,
+                        now_ts()
+                    ],
+                );
+            }
+        }
         Ok(())
     }
 
@@ -754,10 +938,41 @@ impl Store {
 
     /// 查询本地已发现但尚未成功上报给服务端的命中记录（用于启动/重连后自动补传）。
     pub fn unreported_findings(&self, limit: usize) -> Result<Vec<Finding>> {
+        self.unreported_findings_for(limit, None)
+    }
+
+    /// 同 [`Self::unreported_findings`]，但只返回级别不低于 `min_severity` 的命中。
+    ///
+    /// 低于外发阈值的命中永远不会被发送，若参与补传查询会一直占用窗口，
+    /// 把真正需要上报的高危记录挤出 `LIMIT`。
+    pub fn unreported_findings_for(
+        &self,
+        limit: usize,
+        min_severity: Option<Severity>,
+    ) -> Result<Vec<Finding>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
+        let severity_filter = min_severity.map(|minimum| {
+            let levels = [
+                Severity::Info,
+                Severity::Low,
+                Severity::Medium,
+                Severity::High,
+                Severity::Critical,
+            ]
+            .into_iter()
+            .filter(|severity| *severity >= minimum)
+            .map(|severity| format!("'{}'", severity.as_str()))
+            .collect::<Vec<_>>()
+            .join(",");
+            levels
+        });
+        let where_severity = severity_filter
+            .as_ref()
+            .map(|levels| format!(" AND f.severity IN ({levels})"))
+            .unwrap_or_default();
+        let sql = format!(
             "SELECT f.path, f.rule_id, f.rule_name, f.category, f.severity,
-                    f.masked, f.match_hash, f.line, f.snippet, f.raw_match
+                    f.masked, f.match_hash, f.line, f.column_no, f.snippet, f.raw_match
              FROM findings f
              WHERE NOT EXISTS (
                  SELECT 1 FROM reported_events r
@@ -765,14 +980,16 @@ impl Store {
                    AND r.rule_id = f.rule_id
                    AND r.match_hash = f.match_hash
                    AND r.status = 'sent'
-             )
-             ORDER BY f.detected_at DESC
-             LIMIT ?1",
-        )?;
+             ){where_severity}
+             ORDER BY f.detected_at ASC, f.id ASC
+             LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit.max(1) as i64], |row| {
             let path: String = row.get(0)?;
             let severity_str: String = row.get(4)?;
             let line = row.get::<_, i64>(7)?.max(0) as usize;
+            let column = row.get::<_, i64>(8)?.max(1) as usize;
             Ok(Finding {
                 rule_id: row.get(1)?,
                 rule_name: row.get(2)?,
@@ -780,18 +997,24 @@ impl Store {
                 severity: severity_str.parse().unwrap_or(Severity::Medium),
                 path: PathBuf::from(path),
                 line,
-                column: 1,
+                column,
                 masked: row.get(5)?,
-                snippet: row.get(8)?,
+                snippet: row.get(9)?,
                 match_hash: row.get(6)?,
-                raw: row.get(9)?,
+                raw: row.get(10)?,
                 start: 0,
                 end: 0,
             })
         })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let finding = row?;
+            if let Some(minimum) = min_severity {
+                if finding.severity < minimum {
+                    continue;
+                }
+            }
+            out.push(finding);
         }
         Ok(out)
     }

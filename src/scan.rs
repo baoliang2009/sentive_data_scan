@@ -17,6 +17,41 @@ use crate::rules::RuleSet;
 use crate::store::{FileState, Store};
 use crate::util::{effective_threads, path_to_key};
 
+/// 校验扫描过滤配置（glob 语法等）是否可用。
+pub fn validate_scan_config(config: &Config) -> Result<()> {
+    PathFilter::build(config).map(|_| ())
+}
+
+/// 规则集与扫描过滤策略的共同指纹。
+///
+/// 只算规则本身不够：白名单路径（`allow_globs`）、排除目录/扩展名等过滤变化
+/// 同样会改变哪些文件应该被扫描；不纳入指纹的话，策略更新不会触发重扫。
+fn scanner_fingerprint(config: &Config, rules: &RuleSet) -> String {
+    let mut material = String::new();
+    material.push_str(&rules.fingerprint());
+    material.push_str("|allow_globs:");
+    let mut allow_globs = config.scan.allow_globs.clone();
+    allow_globs.sort();
+    material.push_str(&allow_globs.join(","));
+    material.push_str("|exclude_globs:");
+    let mut exclude_globs = config.scan.exclude_globs.clone();
+    exclude_globs.sort();
+    material.push_str(&exclude_globs.join(","));
+    material.push_str("|exclude_extensions:");
+    let mut exclude_ext = config.scan.exclude_extensions.clone();
+    exclude_ext.sort();
+    material.push_str(&exclude_ext.join(","));
+    material.push_str("|include_extensions:");
+    let mut include_ext = config.scan.include_extensions.clone();
+    include_ext.sort();
+    material.push_str(&include_ext.join(","));
+    material.push_str(&format!(
+        "|default_excludes:{}|skip_hidden:{}|ignore_temp:{}",
+        config.scan.use_default_excludes, config.scan.skip_hidden, config.watch.ignore_temp_files
+    ));
+    crate::util::sha256_hex_str(&material)
+}
+
 /// Shared, lock-free counters used by the local console to render live progress.
 #[derive(Debug, Default)]
 pub struct ScanProgress {
@@ -91,7 +126,7 @@ impl Scanner {
             .thread_name(|index| format!("sentinel-scan-{index}"))
             .build()
             .context("无法创建扫描线程池")?;
-        let rules_fingerprint = rules.fingerprint();
+        let rules_fingerprint = scanner_fingerprint(&config, &rules);
         let previous = match store.get_meta("rules_fingerprint") {
             Ok(value) => value,
             Err(error) => {
@@ -174,7 +209,8 @@ impl Scanner {
         let Some(forwarder) = &self.forwarder else {
             return 0;
         };
-        let Ok(pending) = self.store.unreported_findings(500) else {
+        let min_severity = self.config.syslog.min_severity;
+        let Ok(pending) = self.store.unreported_findings_for(500, Some(min_severity)) else {
             return 0;
         };
         if pending.is_empty() {
@@ -182,9 +218,16 @@ impl Scanner {
         }
         let count = pending.len();
         tracing::info!(count, "检测到本地有未上报的敏感文件记录，开始自动补传");
+        // 与实时扫描保持一致：同一路径聚合成一个批次，而不是一条命中发一个报文。
+        let mut grouped: HashMap<PathBuf, Vec<Finding>> = HashMap::new();
         for finding in pending {
-            let path = finding.path.clone();
-            forwarder.submit(&path, vec![finding]);
+            grouped
+                .entry(finding.path.clone())
+                .or_default()
+                .push(finding);
+        }
+        for (path, findings) in grouped {
+            forwarder.submit(&path, findings);
         }
         count
     }
@@ -241,6 +284,22 @@ impl Scanner {
         if removed > 0 {
             tracing::info!(removed, "清理已删除文件的台账与命中记录");
         }
+        // 被白名单/排除规则过滤掉的路径不会再出现在遍历结果里，
+        // 也不应继续保留旧命中。只在过滤指纹相对上次扫描发生变化时
+        // 做全量清理，避免每次增量扫描都遍历整张台账。
+        let fingerprint_changed = self
+            .store
+            .get_meta("filter_fingerprint")
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(self.rules_fingerprint.as_str());
+        if fingerprint_changed && self.covers_configured_roots(roots) {
+            let pruned_excluded = self.prune_excluded(&existing_roots, &states);
+            if pruned_excluded > 0 {
+                tracing::info!(pruned_excluded, "清理已被过滤路径的历史命中记录");
+            }
+        }
 
         let summary = stats.finish(started_at);
         if let Err(error) = self.store.record_scan(started_ts, &summary, roots) {
@@ -251,7 +310,12 @@ impl Scanner {
                 .store
                 .set_meta("rules_fingerprint", &self.rules_fingerprint)
             {
-                Ok(()) => self.rules_dirty.store(false, Ordering::Relaxed),
+                Ok(()) => {
+                    self.rules_dirty.store(false, Ordering::Relaxed);
+                    let _ = self
+                        .store
+                        .set_meta("filter_fingerprint", &self.rules_fingerprint);
+                }
                 Err(error) => tracing::warn!(error = %error, "写入规则指纹失败"),
             }
         }
@@ -320,6 +384,32 @@ impl Scanner {
             .count()
     }
 
+    /// 清理“文件仍在，但已不再符合当前扫描过滤条件”的台账记录。
+    ///
+    /// `WalkDir` 用 `filter_entry` 剪枝，被 `allow_globs` / 排除目录排除的路径
+    /// 根本不会进入 `process_path`；若不在这里清理，旧命中会永久残留在控制台。
+    fn prune_excluded(&self, roots: &[PathBuf], states: &HashMap<String, FileState>) -> usize {
+        let mut removed = 0usize;
+        for key in states.keys() {
+            if key.contains('\u{FFFD}') {
+                continue;
+            }
+            let path = Path::new(key);
+            if !roots.iter().any(|root| path.starts_with(root)) {
+                continue;
+            }
+            if !path.exists() {
+                continue;
+            }
+            if self.filter.is_watched_path(path) {
+                continue;
+            }
+            if self.store.remove_file(path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
     fn walk<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = DirEntry> + 'a {
         WalkDir::new(root)
             .follow_links(self.config.scan.follow_symlinks)
@@ -416,6 +506,9 @@ impl Scanner {
             Ok(ExtractOutcome::Skip(reason)) => {
                 stats.skipped.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(path = %path.display(), reason, "跳过文件");
+                // 文件内容已变成二进制/无法解析/空文件/超过上限：当前扫描无法
+                // 再确认这些命中仍存在，旧记录继续留在台账里只会误导控制台。
+                let _ = self.store.remove_file(path);
             }
             Ok(ExtractOutcome::Content(content)) => {
                 tracing::debug!(
@@ -477,8 +570,13 @@ impl Scanner {
                             if !findings.is_empty() {
                                 let reported =
                                     self.store.reported_keys_for_path(path).unwrap_or_default();
+                                // 只有达到外发阈值（min_severity）的命中才参与上报；
+                                // 否则低级别命中永远留在“未上报”状态，挤占补传窗口。
                                 let fresh: Vec<Finding> = findings
                                     .iter()
+                                    .filter(|finding| {
+                                        finding.severity >= self.config.syslog.min_severity
+                                    })
                                     .filter(|finding| {
                                         !reported.contains(&(
                                             finding.rule_id.clone(),

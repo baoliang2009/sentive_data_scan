@@ -540,17 +540,25 @@ impl Config {
         let mut next = self.clone();
         if !policy.scan_roots.is_empty() {
             let mut merged = next.scan.roots.clone();
+            let mut watch_merged = next.watch.roots.clone();
             for raw in &policy.scan_roots {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
                 let path = PathBuf::from(trimmed);
+                // watch.roots 为空时 watch_roots() 会复用 scan.roots；只有本地
+                // 显式配置了 watch.roots 时，才需要把统一下发的扫描目录合并进监听列表，
+                // 否则服务端新增的目录只能等定时全量扫描，落盘监控看不到。
+                if !watch_merged.is_empty() && !watch_merged.contains(&path) {
+                    watch_merged.push(path.clone());
+                }
                 if !merged.contains(&path) {
                     merged.push(path);
                 }
             }
             next.scan.roots = merged;
+            next.watch.roots = watch_merged;
         }
         // 只有服务端显式下发的项才覆盖本地值，避免「没配也算下发」。
         if let Some(hours) = policy.full_scan_interval_hours {
