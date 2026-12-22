@@ -13,6 +13,7 @@ pub mod ingest;
 pub mod report;
 pub mod rules;
 pub mod store;
+pub mod syslog_forward;
 pub mod tls;
 pub mod webhook;
 
@@ -94,6 +95,7 @@ pub struct AppState {
     pub auth: Arc<AuthState>,
     pub ingest_stats: Arc<ingest::IngestStats>,
     pub webhook: Option<Arc<webhook::WebhookDispatcher>>,
+    pub syslog_forward: Arc<syslog_forward::ServerSyslogForwarder>,
     pub started_at: Instant,
     pub stopped: Arc<AtomicBool>,
     pub config_path: PathBuf,
@@ -174,8 +176,14 @@ pub fn run(config_path: Option<PathBuf>) -> Result<()> {
     }
 
     let webhook = webhook::WebhookDispatcher::spawn(&config.webhook);
+    let syslog_forward = syslog_forward::ServerSyslogForwarder::spawn(&config.syslog_forward);
     let stats = if config.ingest.enabled {
-        ingest::spawn_with_webhook(&config, Arc::clone(&store), webhook.clone())?
+        ingest::spawn_with_dispatchers(
+            &config,
+            Arc::clone(&store),
+            webhook.clone(),
+            Some(Arc::clone(&syslog_forward)),
+        )?
     } else {
         Arc::new(ingest::IngestStats::default())
     };
@@ -190,6 +198,7 @@ pub fn run(config_path: Option<PathBuf>) -> Result<()> {
         auth,
         ingest_stats: stats,
         webhook,
+        syslog_forward,
         started_at: Instant::now(),
         stopped: Arc::new(AtomicBool::new(false)),
         config_path: path,

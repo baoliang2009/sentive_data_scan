@@ -1899,6 +1899,48 @@
       (config.webhook && config.webhook.has_url ? '已配置' : '未配置') +
       '</div></div>' +
       '</div></section>' +
+      (function () {
+        var sf = config.syslog_forward || {};
+        var sfProto = (sf.protocol || 'udp').toLowerCase();
+        var sfSev = sf.min_severity || 'medium';
+        return (
+          '<section class="card"><div class="card-head"><div><h2>Syslog 外发转发</h2>' +
+          '<div class="small muted" style="margin-top:2px">将客户端上报的敏感告警实时转发到上游 SIEM / 第三方 Syslog 服务端（支持 UDP 与 TCP，保存后立即热生效）</div></div>' +
+          '<div style="display:flex;align-items:center;gap:8px">' +
+          '<span class="small muted" id="sf-save-status"></span>' +
+          '<button class="btn btn-sm" data-action="test-syslog-forward">测试发送</button>' +
+          '<button class="btn btn-sm btn-primary" data-action="save-syslog-forward">保存配置</button>' +
+          '</div></div>' +
+          '<div style="padding:16px;display:grid;gap:12px">' +
+          '<div class="row2">' +
+          '<label class="field"><span>转发状态</span><select class="select" id="sf-enabled">' +
+          '<option value="0"' + (!sf.enabled ? ' selected' : '') + '>已关闭</option>' +
+          '<option value="1"' + (sf.enabled ? ' selected' : '') + '>已启用</option>' +
+          '</select></label>' +
+          '<label class="field"><span>传输协议</span><select class="select" id="sf-protocol">' +
+          '<option value="udp"' + (sfProto === 'udp' ? ' selected' : '') + '>UDP</option>' +
+          '<option value="tcp"' + (sfProto === 'tcp' ? ' selected' : '') + '>TCP</option>' +
+          '</select></label>' +
+          '</div>' +
+          '<div class="row2">' +
+          '<label class="field"><span>目标 Syslog 地址（host:port）</span>' +
+          '<input class="input" id="sf-server" type="text" placeholder="例如 10.0.0.10:514" value="' +
+          esc(sf.server || '') +
+          '"></label>' +
+          '<label class="field"><span>最低转发级别</span><select class="select" id="sf-min-sev">' +
+          '<option value="low"' + (sfSev === 'low' ? ' selected' : '') + '>低危</option>' +
+          '<option value="medium"' + (sfSev === 'medium' ? ' selected' : '') + '>中危</option>' +
+          '<option value="high"' + (sfSev === 'high' ? ' selected' : '') + '>高危</option>' +
+          '<option value="critical"' + (sfSev === 'critical' ? ' selected' : '') + '>严重</option>' +
+          '</select></label>' +
+          '</div>' +
+          '<label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">' +
+          '<input type="checkbox" id="sf-snippet"' +
+          (sf.include_snippet !== false ? ' checked' : '') +
+          '> 转发报文包含脱敏上下文片段（snippet）</label>' +
+          '</div></section>'
+        );
+      })() +
       '<section class="card"><div class="card-head"><div><h2>管理员账号</h2>' +
       '<div class="small muted" style="margin-top:2px">支持配置多个控制台管理员（默认账号 admin / admin123）</div></div>' +
       '<button class="btn btn-sm btn-primary" data-action="add-admin">新增管理员</button></div>' +
@@ -2155,6 +2197,42 @@
         api('/api/webhook/test', { method: 'POST', body: {} })
           .then(function () {
             toast('测试告警已发送');
+          })
+          .catch(showError);
+        break;
+      case 'save-syslog-forward': {
+        var sfBtn = actionEl;
+        var sfStatus = $('#sf-save-status');
+        var payload = {
+          enabled: $('#sf-enabled') ? $('#sf-enabled').value === '1' : false,
+          protocol: $('#sf-protocol') ? $('#sf-protocol').value : 'udp',
+          server: $('#sf-server') ? $('#sf-server').value.trim() : '',
+          min_severity: $('#sf-min-sev') ? $('#sf-min-sev').value : 'medium',
+          include_snippet: $('#sf-snippet') ? $('#sf-snippet').checked : true
+        };
+        sfBtn.disabled = true;
+        sfBtn.textContent = '保存中…';
+        if (sfStatus) sfStatus.textContent = '';
+        api('/api/syslog-forward', { method: 'POST', body: payload })
+          .then(function (resp) {
+            if (state.config && resp && resp.syslog_forward) {
+              state.config.syslog_forward = resp.syslog_forward;
+            }
+            var nextTip = $('#sf-save-status');
+            if (nextTip) nextTip.textContent = '✓ 已保存并热生效';
+            toast('Syslog 转发配置已保存并立即生效');
+          })
+          .catch(showError)
+          .finally(function () {
+            sfBtn.disabled = false;
+            sfBtn.textContent = '保存配置';
+          });
+        break;
+      }
+      case 'test-syslog-forward':
+        api('/api/syslog-forward/test', { method: 'POST', body: {} })
+          .then(function () {
+            toast('Syslog 测试报文已发送');
           })
           .catch(showError);
         break;

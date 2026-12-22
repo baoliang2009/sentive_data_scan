@@ -205,6 +205,9 @@ fn malformed_percent_url_does_not_kill_connection_handler() -> anyhow::Result<()
         )),
         ingest_stats: Arc::new(data_sentinel::server::ingest::IngestStats::default()),
         webhook: None,
+        syslog_forward: data_sentinel::server::syslog_forward::ServerSyslogForwarder::spawn(
+            &config.syslog_forward,
+        ),
         started_at: Instant::now(),
         stopped: Arc::new(AtomicBool::new(false)),
         config_path: dir.path().join("server.toml"),
@@ -283,6 +286,9 @@ fn login_issues_session_cookie_that_authorizes_next_request() -> anyhow::Result<
         )),
         ingest_stats: Arc::new(data_sentinel::server::ingest::IngestStats::default()),
         webhook: None,
+        syslog_forward: data_sentinel::server::syslog_forward::ServerSyslogForwarder::spawn(
+            &config.syslog_forward,
+        ),
         started_at: Instant::now(),
         stopped: Arc::new(AtomicBool::new(false)),
         config_path: dir.path().join("server.toml"),

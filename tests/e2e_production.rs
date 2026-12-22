@@ -71,6 +71,9 @@ impl TestServer {
             auth: auth_state,
             ingest_stats,
             webhook: None,
+            syslog_forward: data_sentinel::server::syslog_forward::ServerSyslogForwarder::spawn(
+                &config.syslog_forward,
+            ),
             started_at: Instant::now(),
             stopped: Arc::clone(&stopped),
             config_path: dir.join("server.toml"),

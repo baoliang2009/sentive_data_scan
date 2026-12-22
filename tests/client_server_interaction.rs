@@ -75,7 +75,15 @@ impl InteractionServer {
             agent_token.to_string(),
             Arc::clone(&store),
         ));
-        let ingest_stats = ingest::spawn(&config, Arc::clone(&store))?;
+        let syslog_forward = data_sentinel::server::syslog_forward::ServerSyslogForwarder::spawn(
+            &config.syslog_forward,
+        );
+        let ingest_stats = ingest::spawn_with_dispatchers(
+            &config,
+            Arc::clone(&store),
+            None,
+            Some(Arc::clone(&syslog_forward)),
+        )?;
         let stopped = Arc::new(AtomicBool::new(false));
         let state = Arc::new(AppState {
             config: Arc::clone(&config),
@@ -83,6 +91,7 @@ impl InteractionServer {
             auth: auth_state,
             ingest_stats,
             webhook: None,
+            syslog_forward,
             started_at: Instant::now(),
             stopped: Arc::clone(&stopped),
             config_path: dir.join("server.toml"),
@@ -1072,5 +1081,145 @@ fn tc_cs_13_http_reliable_reporting_avoids_loss_on_server_outage() -> Result<()>
     recovered_scanner.flush_syslog();
     assert_eq!(store.unreported_findings(10)?.len(), 0);
     assert_eq!(server.store.events(&EventFilter::default())?.1, 2);
+    Ok(())
+}
+
+#[test]
+fn tc_cs_14_server_syslog_forward_udp_tcp_and_hot_reload() -> Result<()> {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+    let dir = tempfile::tempdir()?;
+    let srv_dir = dir.path().join("srv");
+    std::fs::create_dir_all(&srv_dir)?;
+
+    let server = InteractionServer::start(&srv_dir, "tok-sf-14", false, false)?;
+    let cookie = server.admin_login("admin", "admin123")?;
+
+    // 1. 网页接口配置并热启用 UDP 外发
+    let udp_recv = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    udp_recv.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let udp_addr = udp_recv.local_addr()?.to_string();
+
+    let (status, body, _) = server.admin_request(
+        "POST",
+        "/api/syslog-forward",
+        Some(&cookie),
+        Some(&format!(
+            r#"{{"enabled":true,"protocol":"udp","server":"{udp_addr}","min_severity":"medium","include_snippet":true}}"#
+        )),
+    )?;
+    assert_eq!(status, 200, "保存 UDP 转发配置失败: {body}");
+
+    // 1a. 测试发送
+    let (status, body, _) = server.admin_request(
+        "POST",
+        "/api/syslog-forward/test",
+        Some(&cookie),
+        Some("{}"),
+    )?;
+    assert_eq!(status, 200, "UDP 测试发送失败: {body}");
+    let mut buf = [0u8; 4096];
+    let (n, _) = udp_recv.recv_from(&mut buf)?;
+    let test_msg = String::from_utf8_lossy(&buf[..n]);
+    assert!(test_msg.contains("DataSentinelServer"), "{test_msg}");
+    assert!(test_msg.contains("event=\"test\""), "{test_msg}");
+
+    // 1b. 客户端上报一条告警，验证服务端异步转发 UDP
+    let mut http = std::net::TcpStream::connect(&server.http_addr)?;
+    let ev1 = serde_json::json!({
+        "agent_id": "sf-agent-1",
+        "hostname": "pc-udp",
+        "username": "alice",
+        "findings": [{
+            "rule_id": "cn_mobile",
+            "rule_name": "手机号",
+            "category": "contact",
+            "severity": "high",
+            "masked": "138****5678",
+            "matched": "138****5678",
+            "file_name": "a.txt",
+            "path": "/tmp/a.txt",
+            "line": 1,
+            "column": 1,
+            "snippet": "138****5678",
+            "match_hash": "sf-h1",
+            "time": "2026-12-22T00:00:00Z"
+        }]
+    })
+    .to_string();
+    let req1 = format!(
+        "POST /api/agent/events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer tok-sf-14\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        server.http_addr,
+        ev1.len(),
+        ev1
+    );
+    http.write_all(req1.as_bytes())?;
+    let mut resp1 = String::new();
+    let _ = http.read_to_string(&mut resp1);
+    assert!(resp1.starts_with("HTTP/1.1 200"), "{resp1}");
+
+    let (n, _) = udp_recv.recv_from(&mut buf)?;
+    let udp_fwd = String::from_utf8_lossy(&buf[..n]);
+    assert!(udp_fwd.contains("event=\"cn_mobile\""), "{udp_fwd}");
+    assert!(udp_fwd.contains("138****5678"), "{udp_fwd}");
+
+    // 2. 网页接口热更新切换为 TCP 外发
+    let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let tcp_addr = tcp_listener.local_addr()?.to_string();
+    let (status, body, _) = server.admin_request(
+        "POST",
+        "/api/syslog-forward",
+        Some(&cookie),
+        Some(&format!(
+            r#"{{"enabled":true,"protocol":"tcp","server":"{tcp_addr}","min_severity":"medium","include_snippet":true}}"#
+        )),
+    )?;
+    assert_eq!(status, 200, "热切换 TCP 转发配置失败: {body}");
+
+    let tcp_handle = std::thread::spawn(move || -> Result<String> {
+        let (stream, _) = tcp_listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        Ok(line)
+    });
+
+    let mut http2 = std::net::TcpStream::connect(&server.http_addr)?;
+    let ev2 = serde_json::json!({
+        "agent_id": "sf-agent-2",
+        "hostname": "pc-tcp",
+        "username": "bob",
+        "findings": [{
+            "rule_id": "cn_id_card",
+            "rule_name": "身份证",
+            "category": "identity",
+            "severity": "critical",
+            "masked": "110105********002X",
+            "matched": "110105********002X",
+            "file_name": "b.txt",
+            "path": "/tmp/b.txt",
+            "line": 2,
+            "column": 1,
+            "snippet": "110105********002X",
+            "match_hash": "sf-h2",
+            "time": "2026-12-22T00:00:01Z"
+        }]
+    })
+    .to_string();
+    let req2 = format!(
+        "POST /api/agent/events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer tok-sf-14\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        server.http_addr,
+        ev2.len(),
+        ev2
+    );
+    http2.write_all(req2.as_bytes())?;
+    let mut resp2 = String::new();
+    let _ = http2.read_to_string(&mut resp2);
+    assert!(resp2.starts_with("HTTP/1.1 200"), "{resp2}");
+
+    let tcp_fwd = tcp_handle.join().expect("tcp thread")?;
+    assert!(tcp_fwd.contains("event=\"cn_id_card\""), "{tcp_fwd}");
+    assert!(tcp_fwd.contains("110105********002X"), "{tcp_fwd}");
     Ok(())
 }

@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use super::config::ServerConfig;
 use super::store::{IncomingBatch, IncomingFinding, IngestJobItem, ServerStore};
+use super::syslog_forward::ServerSyslogForwarder;
 use super::webhook::WebhookDispatcher;
 
 /// 接收统计，供控制台展示。
@@ -205,7 +206,7 @@ pub fn parse_message(message: &str) -> Result<Payload> {
 
 /// 启动接收器（非阻塞：在后台线程里跑，返回统计句柄）。
 pub fn spawn(config: &ServerConfig, store: Arc<ServerStore>) -> Result<Arc<IngestStats>> {
-    spawn_with_webhook(config, store, None)
+    spawn_with_dispatchers(config, store, None, None)
 }
 
 /// 启动接收器并附带 Webhook 主动告警推送。
@@ -213,6 +214,16 @@ pub fn spawn_with_webhook(
     config: &ServerConfig,
     store: Arc<ServerStore>,
     webhook: Option<Arc<WebhookDispatcher>>,
+) -> Result<Arc<IngestStats>> {
+    spawn_with_dispatchers(config, store, webhook, None)
+}
+
+/// 启动接收器并附带 Webhook 与 Syslog 转发。
+pub fn spawn_with_dispatchers(
+    config: &ServerConfig,
+    store: Arc<ServerStore>,
+    webhook: Option<Arc<WebhookDispatcher>>,
+    syslog_forward: Option<Arc<ServerSyslogForwarder>>,
 ) -> Result<Arc<IngestStats>> {
     let stats = Arc::new(IngestStats::default());
     let protocols = config.listen_protocols();
@@ -225,9 +236,10 @@ pub fn spawn_with_webhook(
         let store = Arc::clone(&store);
         let stats = Arc::clone(&stats);
         let webhook = webhook.clone();
+        let syslog_forward = syslog_forward.clone();
         std::thread::Builder::new()
             .name("sentinel-ingest-writer".into())
-            .spawn(move || run_batch_writer(rx, &store, &stats, &webhook))
+            .spawn(move || run_batch_writer(rx, &store, &stats, &webhook, &syslog_forward))
             .context("无法启动 syslog 批量落盘线程")?;
     }
 
@@ -258,6 +270,7 @@ fn run_batch_writer(
     store: &Arc<ServerStore>,
     stats: &Arc<IngestStats>,
     webhook: &Option<Arc<WebhookDispatcher>>,
+    syslog_forward: &Option<Arc<ServerSyslogForwarder>>,
 ) {
     const MAX_BATCH: usize = 256;
     const BATCH_WINDOW: Duration = Duration::from_millis(25);
@@ -292,6 +305,9 @@ fn run_batch_writer(
                     if inserted > 0 {
                         if let Some(dispatcher) = webhook {
                             dispatcher.notify_batch(&batch);
+                        }
+                        if let Some(forwarder) = syslog_forward {
+                            forwarder.notify_batch(&batch);
                         }
                     }
                 }

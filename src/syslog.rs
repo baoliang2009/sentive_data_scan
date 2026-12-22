@@ -366,6 +366,20 @@ impl SyslogSender {
         self.send_one(&mut transport, &target, message.as_bytes(), timeout)
     }
 
+    /// 发送一条自定义事件类型的 RFC 5424 JSON 报文（供服务端 Syslog 转发复用传输层）。
+    pub fn send_event_json(&self, severity: Severity, event: &str, json_body: &str) -> Result<()> {
+        let target = self
+            .resolve_target()
+            .context("没有可用的 syslog 服务端地址")?;
+        let message = self.wrap(severity, event, json_body);
+        let timeout = Duration::from_millis(self.config.timeout_ms.max(200));
+        let mut transport = match self.transport.lock() {
+            Ok(transport) => transport,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.send_one(&mut transport, &target, message.as_bytes(), timeout)
+    }
+
     fn send_one(
         &self,
         transport: &mut Transport,

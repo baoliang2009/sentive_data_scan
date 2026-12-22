@@ -213,6 +213,7 @@ pub fn handle_agent(request: &Request, state: &AppState) -> (u16, &'static str, 
                         if let Some(dispatcher) = &state.webhook {
                             dispatcher.notify_batch(&batch);
                         }
+                        state.syslog_forward.notify_batch(&batch);
                     }
                     ok(json!({ "ok": true, "inserted": inserted }))
                 }
@@ -593,9 +594,95 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
                 "min_severity": state.config.webhook.min_severity.as_str(),
                 "has_url": !state.config.webhook.url.trim().is_empty(),
             },
+            "syslog_forward": state.syslog_forward.current_config(),
             "console_bind": state.config.server.bind,
             "version": env!("CARGO_PKG_VERSION"),
         })),
+
+        ("POST", "/api/syslog-forward") => {
+            let body = match request.json() {
+                Ok(body) => body,
+                Err(error) => return error_response(400, error),
+            };
+            let mut next = state.syslog_forward.current_config();
+            if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                next.enabled = enabled;
+            }
+            if let Some(protocol) = body.get("protocol").and_then(Value::as_str) {
+                next.protocol = protocol.trim().to_ascii_lowercase();
+            }
+            if let Some(server) = body.get("server").and_then(Value::as_str) {
+                next.server = server.trim().to_string();
+            }
+            if let Some(sev_str) = body.get("min_severity").and_then(Value::as_str) {
+                match sev_str.trim().parse::<crate::model::Severity>() {
+                    Ok(sev) => next.min_severity = sev,
+                    Err(err) => return error_response(400, err),
+                }
+            }
+            if let Some(include_snippet) = body.get("include_snippet").and_then(Value::as_bool) {
+                next.include_snippet = include_snippet;
+            }
+            if let Err(error) = state.syslog_forward.update_config(next.clone()) {
+                return error_response(400, format!("{error:#}"));
+            }
+            if state.config_path.exists() {
+                if let Ok(raw) = std::fs::read_to_string(&state.config_path) {
+                    let mut updated = crate::tomlpatch::set_key(
+                        &raw,
+                        "syslog_forward",
+                        "enabled",
+                        if next.enabled { "true" } else { "false" },
+                    );
+                    updated = crate::tomlpatch::set_key(
+                        &updated,
+                        "syslog_forward",
+                        "protocol",
+                        &crate::tomlpatch::toml_quote(&next.protocol),
+                    );
+                    updated = crate::tomlpatch::set_key(
+                        &updated,
+                        "syslog_forward",
+                        "server",
+                        &crate::tomlpatch::toml_quote(&next.server),
+                    );
+                    updated = crate::tomlpatch::set_key(
+                        &updated,
+                        "syslog_forward",
+                        "min_severity",
+                        &crate::tomlpatch::toml_quote(next.min_severity.as_str()),
+                    );
+                    updated = crate::tomlpatch::set_key(
+                        &updated,
+                        "syslog_forward",
+                        "include_snippet",
+                        if next.include_snippet {
+                            "true"
+                        } else {
+                            "false"
+                        },
+                    );
+                    let _ = std::fs::write(&state.config_path, updated);
+                }
+            }
+            let _ = state.store.record_audit(
+                actor,
+                "update_syslog_forward",
+                &format!(
+                    "enabled={} protocol={} server={} min_severity={}",
+                    next.enabled,
+                    next.protocol,
+                    next.server,
+                    next.min_severity.as_str()
+                ),
+            );
+            ok(json!({ "ok": true, "syslog_forward": next }))
+        }
+
+        ("POST", "/api/syslog-forward/test") => match state.syslog_forward.send_test() {
+            Ok(()) => ok(json!({ "ok": true })),
+            Err(error) => error_response(400, format!("Syslog 外发测试失败：{error:#}")),
+        },
 
         ("POST", "/api/webhook/test") => match &state.webhook {
             Some(dispatcher) => match dispatcher.send_test() {

@@ -82,3 +82,17 @@ format = "generic"
 # 推送最低级别：low / medium / high / critical
 min_severity = "high"
 insecure_tls = false
+
+[syslog_forward]
+# 服务端 Syslog 外发开关（支持将告警转发给上游 SIEM / 第三方 Syslog 服务端）
+enabled = false
+# 转发协议：udp / tcp
+protocol = "udp"
+# 目标地址，例如 10.0.0.10:514
+server = ""
+facility = "auth"
+app_name = "DataSentinelServer"
+# 外发最低级别：low / medium / high / critical
+min_severity = "medium"
+timeout_ms = 2000
+include_snippet = true

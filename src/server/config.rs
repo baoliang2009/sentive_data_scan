@@ -24,6 +24,59 @@ pub struct ServerConfig {
     pub tls: TlsConfig,
     pub discover: DiscoverConfig,
     pub webhook: WebhookConfig,
+    pub syslog_forward: SyslogForwardConfig,
+}
+
+/// 服务端 Syslog 外发配置：将收到的敏感告警转发至上游 SIEM 或第三方 Syslog 服务端。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyslogForwardConfig {
+    pub enabled: bool,
+    /// 转发协议：`udp` / `tcp`
+    pub protocol: String,
+    /// 目标地址，例如 `10.0.0.10:514`
+    pub server: String,
+    pub facility: String,
+    pub app_name: String,
+    pub min_severity: crate::model::Severity,
+    pub timeout_ms: u64,
+    pub include_snippet: bool,
+}
+
+impl Default for SyslogForwardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            protocol: "udp".to_string(),
+            server: String::new(),
+            facility: "auth".to_string(),
+            app_name: "DataSentinelServer".to_string(),
+            min_severity: crate::model::Severity::Medium,
+            timeout_ms: 2000,
+            include_snippet: true,
+        }
+    }
+}
+
+impl SyslogForwardConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(
+            self.protocol.trim().to_ascii_lowercase().as_str(),
+            "udp" | "tcp"
+        ) {
+            bail!("syslog_forward.protocol 只支持 udp 或 tcp");
+        }
+        if self.enabled {
+            let target = self.server.trim();
+            if target.is_empty() || !has_host_port(target) {
+                bail!(
+                    "syslog_forward.enabled = true 时，server 需为 host:port 形式，例如 10.0.0.10:514（当前：{}）",
+                    self.server
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +296,7 @@ impl ServerConfig {
         if self.auth.session_ttl_minutes == 0 {
             bail!("auth.session_ttl_minutes 必须大于 0");
         }
+        self.syslog_forward.validate()?;
         Ok(())
     }
 
@@ -414,5 +468,21 @@ mod tests {
         // 关闭广播时不再校验服务名（不广播就无所谓）
         config.discover.enabled = false;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_syslog_forward_config() {
+        let mut config = ServerConfig::default();
+        assert!(config.validate().is_ok());
+
+        config.syslog_forward.enabled = true;
+        assert!(config.validate().is_err(), "启用时必须提供目标地址");
+
+        config.syslog_forward.server = "10.0.0.10:514".to_string();
+        config.syslog_forward.protocol = "tcp".to_string();
+        assert!(config.validate().is_ok());
+
+        config.syslog_forward.protocol = "http".to_string();
+        assert!(config.validate().is_err(), "不支持的协议应被拒绝");
     }
 }
