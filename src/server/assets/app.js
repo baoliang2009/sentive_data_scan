@@ -9,6 +9,7 @@
     events: [],
     eventsTotal: 0,
     eventsHits: 0,
+    selectedEvents: {},
     facets: { users: [], hostnames: [], categories: [], severities: [] },
     agents: [],
     rules: null,
@@ -716,8 +717,10 @@
       state.events = data.items || [];
       state.eventsTotal = data.total || 0;
       state.eventsHits = data.hits_total || 0;
+      state.selectedEvents = {};
       $('#view').innerHTML = eventsHtml();
       bindFilterInputs();
+      bindEventSelection();
     });
   }
 
@@ -1093,6 +1096,9 @@
               '<tr class="event-row" data-event-idx="' +
               idx +
               '">' +
+              '<td class="col-check"><input type="checkbox" class="event-select-cb" data-event-idx="' +
+              idx +
+              '" aria-label="选择告警日志"></td>' +
               '<td class="cell-sub">' +
               '<div class="ellipsis" title="' +
               esc(fmtTs(event.received_at)) +
@@ -1198,14 +1204,17 @@
                       esc(event.id) +
                       '" data-path="' +
                       esc(event.path) +
-                      '">删除</button>'
+                      '">删文件</button>'
                     : '') +
+              '<button class="btn btn-sm btn-danger" data-action="delete-event-log" data-event-idx="' +
+              idx +
+              '" title="仅删除服务端告警日志">删日志</button>' +
               '</div></td>' +
               '</tr>'
             );
           })
           .join('')
-      : '<tr><td colspan="7"><div class="empty">没有符合条件的告警</div></td></tr>';
+      : '<tr><td colspan="8"><div class="empty">没有符合条件的告警</div></td></tr>';
 
     var totalPages = Math.max(1, Math.ceil(state.eventsTotal / state.pageSize));
     var from = state.eventsTotal ? state.page * state.pageSize + 1 : 0;
@@ -1226,11 +1235,13 @@
       esc(state.filters.q) +
       '">' +
       '<span class="spacer"></span>' +
+      '<button class="btn btn-sm btn-danger" id="btn-batch-delete-events" data-action="delete-selected-events" disabled>批量删日志</button>' +
       '<button class="btn btn-sm" data-action="export-csv">导出 CSV</button>' +
       '<button class="btn btn-sm" data-action="export-html">导出 HTML</button>' +
       '<button class="btn btn-sm" data-action="reset-filters">重置</button>' +
       '</div>' +
       '<div class="table-wrap events-table-wrap"><table class="grid grid-fixed"><thead><tr>' +
+      '<th class="col-check"><input type="checkbox" id="events-select-all" title="全选当前页"></th>' +
       '<th class="col-time">时间</th><th class="col-user">用户 / 主机</th>' +
       '<th class="col-sev">级别 / 命中</th><th class="col-rule">规则</th>' +
       '<th class="col-file">文件与路径</th><th class="col-match">命中内容与上下文</th>' +
@@ -1304,6 +1315,51 @@
         }, 260);
       });
     }
+  }
+
+  function updateBatchDeleteButton() {
+    var btn = $('#btn-batch-delete-events');
+    if (!btn) return;
+    var count = Object.keys(state.selectedEvents).filter(function (k) {
+      return !!state.selectedEvents[k];
+    }).length;
+    btn.disabled = count === 0;
+    btn.textContent = count > 0 ? '批量删日志 (' + count + ')' : '批量删日志';
+  }
+
+  function bindEventSelection() {
+    var selectAll = $('#events-select-all');
+    var checkboxes = Array.prototype.slice.call(document.querySelectorAll('.event-select-cb'));
+    if (selectAll) {
+      selectAll.disabled = checkboxes.length === 0;
+      selectAll.addEventListener('change', function () {
+        var checked = !!selectAll.checked;
+        checkboxes.forEach(function (cb) {
+          cb.checked = checked;
+          var idx = cb.dataset.eventIdx;
+          if (checked) state.selectedEvents[idx] = true;
+          else delete state.selectedEvents[idx];
+        });
+        selectAll.indeterminate = false;
+        updateBatchDeleteButton();
+      });
+    }
+    checkboxes.forEach(function (cb) {
+      cb.addEventListener('change', function () {
+        var idx = cb.dataset.eventIdx;
+        if (cb.checked) state.selectedEvents[idx] = true;
+        else delete state.selectedEvents[idx];
+        if (selectAll) {
+          var checkedCount = checkboxes.filter(function (c) {
+            return c.checked;
+          }).length;
+          selectAll.checked = checkboxes.length > 0 && checkedCount === checkboxes.length;
+          selectAll.indeterminate = checkedCount > 0 && checkedCount < checkboxes.length;
+        }
+        updateBatchDeleteButton();
+      });
+    });
+    updateBatchDeleteButton();
   }
 
   /* ------------------------------------------------------------- 规则 */
@@ -1691,6 +1747,57 @@
     });
     var onlineCount = state.agents.filter(isAgentOnline).length;
     var offlineCount = Math.max(0, state.agents.length - onlineCount);
+    var pendingAgents = state.agents.filter(function (a) {
+      return a.auth_status === 'pending';
+    });
+
+    var pendingCard = pendingAgents.length
+      ? '<section class="card" style="margin-bottom:16px;border-left:4px solid var(--warn)">' +
+        '<div class="card-head"><div><h2>待绑定终端（' +
+        pendingAgents.length +
+        ' 台）</h2>' +
+        '<div class="small muted" style="margin-top:2px">以下客户端已自动上线申请，核对主机名与来源 IP 无误后点击确认绑定，客户端将自动获取 Token 并开始同步。</div>' +
+        '</div><span class="spacer"></span>' +
+        '<button class="btn btn-sm btn-primary" data-action="approve-all-pending">全部确认绑定</button></div>' +
+        '<div class="table-wrap"><table class="grid"><thead><tr>' +
+        '<th>主机</th><th>来源 IP</th><th>用户</th><th>平台</th><th>版本</th><th>申请时间</th><th></th>' +
+        '</tr></thead><tbody>' +
+        pendingAgents
+          .map(function (agent) {
+            return (
+              '<tr><td><strong>' +
+              esc(agent.hostname) +
+              '</strong><div class="cell-sub">' +
+              esc(agent.mac_addr || agent.id.slice(0, 12) + '…') +
+              '</div></td>' +
+              '<td class="cell-sub">' +
+              esc(agent.remote_addr || '—') +
+              '</td><td>' +
+              (agent.username ? esc(agent.username) : '<span class="cell-sub">—</span>') +
+              '</td><td class="cell-sub">' +
+              esc(agent.platform || '—') +
+              '</td><td class="cell-sub">' +
+              esc(agent.version || '—') +
+              '</td><td class="cell-sub" title="' +
+              esc(fmtTs(agent.last_seen)) +
+              '">' +
+              esc(relative(agent.last_seen)) +
+              '</td><td style="white-space:nowrap;text-align:right">' +
+              '<button class="btn btn-sm btn-primary" data-action="approve-agent" data-agent="' +
+              esc(agent.id) +
+              '" data-host="' +
+              esc(agent.hostname) +
+              '">确认绑定</button> ' +
+              '<button class="btn btn-sm btn-danger" data-action="reject-agent" data-agent="' +
+              esc(agent.id) +
+              '" data-host="' +
+              esc(agent.hostname) +
+              '">拒绝</button></td></tr>'
+            );
+          })
+          .join('') +
+        '</tbody></table></div></section>'
+      : '';
 
     var rows = state.agents.length
       ? state.agents
@@ -1698,16 +1805,24 @@
             var applied = byAgent[agent.id] || 0;
             var inSync = applied >= latest;
             var online = isAgentOnline(agent);
+            var authBadge =
+              agent.auth_status === 'pending'
+                ? '<span class="pill warn">待绑定</span>'
+                : agent.auth_status === 'rejected'
+                  ? '<span class="pill danger">已拒绝</span>'
+                  : '<span class="pill ok">已绑定</span>';
             return (
               '<tr><td><strong>' +
               esc(agent.hostname) +
               '</strong><div class="cell-sub">' +
-              esc(agent.id.slice(0, 12)) +
-              '…</div></td>' +
+              esc(agent.mac_addr ? agent.mac_addr : agent.id.slice(0, 12) + '…') +
+              '</div></td>' +
               '<td>' +
               (online
                 ? '<span class="pill ok" title="最近心跳：' + esc(fmtTs(agent.last_seen)) + '">● 在线</span>'
                 : '<span class="pill danger" title="最后在线：' + esc(fmtTs(agent.last_seen)) + '">● 离线</span>') +
+              ' ' +
+              authBadge +
               '</td>' +
               '<td>' +
               (agent.username ? esc(agent.username) : '<span class="cell-sub">—</span>') +
@@ -1731,6 +1846,13 @@
               esc(agent.remote_addr || '') +
               '</div></td>' +
               '<td style="white-space:nowrap;text-align:right">' +
+              (agent.auth_status !== 'approved'
+                ? '<button class="btn btn-sm btn-primary" data-action="approve-agent" data-agent="' +
+                  esc(agent.id) +
+                  '" data-host="' +
+                  esc(agent.hostname) +
+                  '">确认绑定</button> '
+                : '') +
               '<button class="btn btn-sm" data-action="stop-agent" data-agent="' +
               esc(agent.id) +
               '" data-host="' +
@@ -1752,6 +1874,7 @@
       : '<tr><td colspan="8"><div class="empty">还没有终端接入</div></td></tr>';
 
     return (
+      pendingCard +
       '<section class="card"><div class="card-head"><div><h2>已接入终端</h2>' +
       '<div class="small muted" style="margin-top:2px">共 ' +
       state.agents.length +
@@ -2012,7 +2135,7 @@
       if (event.target.classList && event.target.classList.contains('modal-backdrop')) closeModal();
       if (event.target.id === 'detail-drawer-overlay') closeEventDrawer();
       var rowEl = event.target.closest('tr.event-row[data-event-idx]');
-      if (rowEl && !event.target.closest('button, a, input, select')) {
+      if (rowEl && !event.target.closest('button, a, input, select, .col-check')) {
         var idx = Number(rowEl.dataset.eventIdx);
         if (!isNaN(idx) && state.events[idx]) {
           openEventDrawer(state.events[idx]);
@@ -2187,6 +2310,71 @@
                 setTimeout(function () {
                   if (state.route === 'events') loadEvents().catch(function () {});
                 }, 8000);
+              })
+              .catch(showError);
+          }
+        );
+        break;
+      }
+      case 'delete-event-log': {
+        var delIdx = Number(actionEl.dataset.eventIdx);
+        var target = !isNaN(delIdx) ? state.events[delIdx] : null;
+        if (!target) break;
+        var hitCount = Number(target.hit_count) || 1;
+        confirmModal(
+          '确认删除告警日志',
+          '确定删除文件「' +
+            (target.file_name || target.path || '未知') +
+            '」对应的 ' +
+            hitCount +
+            ' 条服务端告警日志记录吗？此操作仅删除服务端日志，不会删除终端本地文件。',
+          '删除日志',
+          true,
+          function () {
+            api('/api/events/delete', {
+              method: 'POST',
+              body: {
+                items: [{ agent_id: target.agent_id, path: target.path || '' }]
+              }
+            })
+              .then(function (resp) {
+                toast('已删除 ' + ((resp && resp.deleted) || 0) + ' 条告警日志');
+                return loadEvents();
+              })
+              .catch(showError);
+          }
+        );
+        break;
+      }
+      case 'delete-selected-events': {
+        var selectedItems = Object.keys(state.selectedEvents)
+          .filter(function (k) {
+            return !!state.selectedEvents[k];
+          })
+          .map(function (k) {
+            return state.events[Number(k)];
+          })
+          .filter(Boolean);
+        if (!selectedItems.length) break;
+        confirmModal(
+          '确认批量删除告警日志',
+          '确定删除已选中的 ' +
+            selectedItems.length +
+            ' 个文件的全部服务端告警日志记录吗？此操作仅删除服务端日志，不会删除终端本地文件。',
+          '批量删除',
+          true,
+          function () {
+            api('/api/events/delete', {
+              method: 'POST',
+              body: {
+                items: selectedItems.map(function (item) {
+                  return { agent_id: item.agent_id, path: item.path || '' };
+                })
+              }
+            })
+              .then(function (resp) {
+                toast('已批量删除 ' + ((resp && resp.deleted) || 0) + ' 条告警日志');
+                return loadEvents();
               })
               .catch(showError);
           }
@@ -2381,6 +2569,53 @@
             })
             .catch(showError);
         });
+        break;
+      }
+      case 'approve-agent': {
+        var apId = actionEl.dataset.agent;
+        var apHost = actionEl.dataset.host;
+        api('/api/agents/approve', { method: 'POST', body: { agent_id: apId } })
+          .then(function () {
+            toast('已绑定终端「' + apHost + '」');
+            return loadAgents();
+          })
+          .catch(showError);
+        break;
+      }
+      case 'reject-agent': {
+        var rejId = actionEl.dataset.agent;
+        var rejHost = actionEl.dataset.host;
+        confirmDialog('拒绝绑定？', '将拒绝「' + rejHost + '」的上线绑定请求。', function () {
+          api('/api/agents/reject', { method: 'POST', body: { agent_id: rejId } })
+            .then(function () {
+              toast('已拒绝绑定「' + rejHost + '」');
+              return loadAgents();
+            })
+            .catch(showError);
+        });
+        break;
+      }
+      case 'approve-all-pending': {
+        var pendingIds = state.agents
+          .filter(function (a) {
+            return a.auth_status === 'pending';
+          })
+          .map(function (a) {
+            return a.id;
+          });
+        if (!pendingIds.length) break;
+        confirmDialog(
+          '批量确认绑定？',
+          '确定将全部 ' + pendingIds.length + ' 台待绑定终端一键确认绑定吗？',
+          function () {
+            api('/api/agents/approve', { method: 'POST', body: { ids: pendingIds } })
+              .then(function (resp) {
+                toast('已批量绑定 ' + ((resp && resp.updated) || pendingIds.length) + ' 台终端');
+                return loadAgents();
+              })
+              .catch(showError);
+          }
+        );
         break;
       }
       case 'stop-agent': {

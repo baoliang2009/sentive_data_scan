@@ -163,6 +163,42 @@ fn file_mtime(path: Option<&PathBuf>) -> Option<std::time::SystemTime> {
     path.and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
 }
 
+fn ensure_sync_config(base_config: &Config, store: &crate::store::Store) -> (Config, bool) {
+    if !base_config.server.enabled {
+        return (base_config.clone(), false);
+    }
+    if !base_config.server.agent_token.trim().is_empty()
+        || crate::sync::enrolled_token(store).is_some()
+    {
+        return (crate::sync::effective_config(base_config, store), true);
+    }
+    if let Ok(mut identity) = crate::identity::Identity::load_or_create(store, base_config) {
+        match crate::sync::ensure_enrolled(base_config, store, &mut identity) {
+            Ok(Some(crate::sync::EnrollState::Approved)) => {
+                tracing::info!(
+                    agent_id = %identity.agent_id,
+                    "服务端已确认绑定，已自动获取通信凭据"
+                );
+                return (crate::sync::effective_config(base_config, store), true);
+            }
+            Ok(Some(crate::sync::EnrollState::Ready)) => {
+                return (crate::sync::effective_config(base_config, store), true);
+            }
+            Ok(Some(crate::sync::EnrollState::Pending)) => {
+                tracing::info!("终端已向服务端发起上线申请，等待控制台管理员确认绑定");
+            }
+            Ok(Some(crate::sync::EnrollState::Rejected)) => {
+                tracing::warn!("服务端拒绝了当前终端的绑定申请");
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "自动向服务端申请上线失败，将在后续周期重试");
+            }
+        }
+    }
+    (base_config.clone(), false)
+}
+
 fn run_loop(
     mut base_config: Arc<Config>,
     mut scanner: Arc<Scanner>,
@@ -174,7 +210,12 @@ fn run_loop(
     let store = Arc::clone(&scanner.store);
     let mut current_bundle = crate::sync::load_cached(&store);
     let mut policy_synced_from_server = false;
-    match crate::sync::fetch_policy(&base_config) {
+    let (startup_sync_cfg, startup_enrolled) = ensure_sync_config(&base_config, &store);
+    match if startup_enrolled {
+        crate::sync::fetch_policy(&startup_sync_cfg)
+    } else {
+        Ok(None)
+    } {
         Ok(Some(bundle)) => {
             policy_synced_from_server = true;
             // 先校验新策略能否在当前客户端编译/应用，成功后才覆盖本地缓存；
@@ -219,7 +260,7 @@ fn run_loop(
             Ok(next_scanner) => {
                 scanner = Arc::new(next_scanner);
                 if let Ok(identity) = crate::identity::Identity::load_or_create(&store, &merged) {
-                    let _ = crate::sync::report_revision(&base_config, &identity, bundle.revision);
+                    let _ = crate::sync::report_revision(&startup_sync_cfg, &identity, bundle.revision);
                 }
                 merged
             }
@@ -271,10 +312,10 @@ fn run_loop(
     };
 
     // 在启动扫描前先从服务端同步已上报状态：防止可自动还原的操作系统每次重启清空本地库后重复上传敏感文件。
-    let mut state_synced_from_server =
+    let mut state_synced_from_server = if startup_enrolled {
         match crate::identity::Identity::load_or_create(&store, &active_config) {
             Ok(identity) => {
-                match crate::sync::sync_state_from_server(&base_config, &store, &identity) {
+                match crate::sync::sync_state_from_server(&startup_sync_cfg, &store, &identity) {
                     Ok(Some(n)) => {
                         if n > 0 {
                             tracing::info!(
@@ -295,7 +336,10 @@ fn run_loop(
                 }
             }
             Err(_) => false,
-        };
+        }
+    } else {
+        false
+    };
 
     let full_scan_running = Arc::new(AtomicBool::new(false));
     let want_startup_scan =
@@ -328,8 +372,9 @@ fn run_loop(
     }
 
     // 启动时即检查是否有待执行的远程指令（如删除敏感文件 / 停止 / 卸载）
-    if crate::sync::process_remote_commands(&base_config, &active_config, &store)
-        != crate::sync::RemoteControlSignal::Continue
+    if startup_enrolled
+        && crate::sync::process_remote_commands(&startup_sync_cfg, &active_config, &store)
+            != crate::sync::RemoteControlSignal::Continue
     {
         running.store(false, Ordering::SeqCst);
         return Ok(());
@@ -503,8 +548,10 @@ fn run_loop(
                     }
                 }
             }
-            if crate::sync::process_remote_commands(&base_config, &active_config, &store)
-                != crate::sync::RemoteControlSignal::Continue
+            let loop_sync_cfg = crate::sync::effective_config(&base_config, &store);
+            if (!loop_sync_cfg.server.agent_token.trim().is_empty())
+                && crate::sync::process_remote_commands(&loop_sync_cfg, &active_config, &store)
+                    != crate::sync::RemoteControlSignal::Continue
             {
                 running.store(false, Ordering::SeqCst);
                 break;
@@ -520,18 +567,22 @@ fn run_loop(
         };
         if last_sync.elapsed() >= effective_sync_interval {
             last_sync = Instant::now();
+            let (sync_cfg, enrolled) = ensure_sync_config(&base_config, &store);
+            if !enrolled {
+                // 等待管理员确认绑定期间不拉取策略，避免产生无意义的 401 日志。
+            } else {
             if !state_synced_from_server {
                 if let Ok(identity) =
                     crate::identity::Identity::load_or_create(&store, &active_config)
                 {
                     if let Ok(Some(_)) =
-                        crate::sync::sync_state_from_server(&base_config, &store, &identity)
+                        crate::sync::sync_state_from_server(&sync_cfg, &store, &identity)
                     {
                         state_synced_from_server = true;
                     }
                 }
             }
-            match crate::sync::fetch_policy(&base_config) {
+            match crate::sync::fetch_policy(&sync_cfg) {
                 Ok(Some(bundle)) if current_bundle.as_ref() != Some(&bundle) => {
                     policy_synced_from_server = true;
                     tracing::info!(revision = bundle.revision, "收到服务端新策略，正在热更新");
@@ -560,7 +611,7 @@ fn run_loop(
                                 crate::identity::Identity::load_or_create(&store, &active_config)
                             {
                                 let _ = crate::sync::report_revision(
-                                    &base_config,
+                                    &sync_cfg,
                                     &identity,
                                     bundle.revision,
                                 );
@@ -603,6 +654,7 @@ fn run_loop(
                 Err(error) => {
                     tracing::warn!(error = %error, "拉取服务端策略失败");
                 }
+            }
             }
         }
 

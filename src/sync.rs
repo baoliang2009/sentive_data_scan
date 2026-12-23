@@ -18,6 +18,8 @@ use crate::identity::Identity;
 use crate::store::Store;
 
 const META_SYNCED_BUNDLE: &str = "synced_bundle";
+const META_ENROLLED_TOKEN: &str = "enrolled_agent_token";
+const META_AGENT_ID: &str = "agent_id";
 
 /// 服务端下发给客户端的完整策略文档。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +91,110 @@ pub fn resolve_server_url(config: &Config) -> Option<String> {
         }
     }
     None
+}
+
+/// 读取本地台账保存的自动绑定 Agent Token。
+pub fn enrolled_token(store: &Store) -> Option<String> {
+    store
+        .get_meta(META_ENROLLED_TOKEN)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 清除本地缓存的自动绑定 Agent Token（例如令牌失效时触发重新申请）。
+pub fn clear_enrolled_token(store: &Store) {
+    let _ = store.set_meta(META_ENROLLED_TOKEN, "");
+}
+
+/// 返回填充了有效 `agent_token` 的运行时配置副本（优先配置文件，其次本地已绑定凭据）。
+pub fn effective_config(config: &Config, store: &Store) -> Config {
+    if !config.server.agent_token.trim().is_empty() {
+        return config.clone();
+    }
+    let mut next = config.clone();
+    if let Some(token) = enrolled_token(store) {
+        next.server.agent_token = token;
+    }
+    next
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrollState {
+    /// 已有手动配置或已缓存绑定 Token，无需申请。
+    Ready,
+    /// 本次申请刚刚获得服务端绑定通过并已落库。
+    Approved,
+    /// 已在服务端登记为待绑定，等待管理员在控制台点击确认。
+    Pending,
+    /// 已被服务端拒绝绑定。
+    Rejected,
+}
+
+/// 当未配置 `agent_token` 时，自动向服务端发起上线绑定申请或轮询绑定结果。
+pub fn ensure_enrolled(
+    config: &Config,
+    store: &Store,
+    identity: &mut Identity,
+) -> Result<Option<EnrollState>> {
+    if !config.server.enabled {
+        return Ok(None);
+    }
+    if !config.server.agent_token.trim().is_empty() || enrolled_token(store).is_some() {
+        return Ok(Some(EnrollState::Ready));
+    }
+    let Some(base_url) = resolve_server_url(config) else {
+        return Ok(None);
+    };
+    let payload = serde_json::json!({
+        "agent_id": identity.agent_id,
+        "hostname": identity.hostname,
+        "username": identity.username,
+        "platform": identity.platform,
+        "version": identity.version,
+        "mac_addr": identity.mac_addr,
+    });
+    let body = serde_json::to_vec(&payload).context("序列化上线申请失败")?;
+    let (status, resp) = http_request(
+        "POST",
+        &base_url,
+        "/api/agent/enroll",
+        "",
+        Some(&body),
+        config.server.insecure_tls,
+    )?;
+    if !(200..300).contains(&status) {
+        let msg = String::from_utf8_lossy(&resp);
+        bail!("上线申请失败（HTTP {status}）：{msg}");
+    }
+    let doc: serde_json::Value =
+        serde_json::from_slice(&resp).context("解析上线申请响应失败")?;
+    match doc.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+        "approved" => {
+            let token = doc
+                .get("agent_token")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("服务端已审批通过但未返回 agent_token")?;
+            store.set_meta(META_ENROLLED_TOKEN, token)?;
+            if let Some(canonical_id) = doc
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if canonical_id != identity.agent_id {
+                    store.set_meta(META_AGENT_ID, canonical_id)?;
+                    identity.agent_id = canonical_id.to_string();
+                }
+            }
+            Ok(Some(EnrollState::Approved))
+        }
+        "rejected" => Ok(Some(EnrollState::Rejected)),
+        _ => Ok(Some(EnrollState::Pending)),
+    }
 }
 
 /// 若配置了服务端地址则拉取最新策略；未配置地址时返回 `Ok(None)`。

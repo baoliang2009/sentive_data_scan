@@ -362,3 +362,315 @@ fn login_issues_session_cookie_that_authorizes_next_request() -> anyhow::Result<
     server.join().ok();
     Ok(())
 }
+
+#[test]
+fn delete_events_supports_single_and_batch_deletion() -> anyhow::Result<()> {
+    use data_sentinel::server::{
+        config::ServerConfig,
+        http,
+        store::{IncomingBatch, IncomingFinding, ServerStore},
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(ServerStore::open(&dir.path().join("server.sqlite"))?);
+    let mut config = ServerConfig::default();
+    config.storage.database = dir.path().join("server.sqlite");
+    let config = Arc::new(config);
+    const PASSWORD: &str = "delete-test-pass";
+    let state = Arc::new(data_sentinel::server::AppState {
+        config: Arc::clone(&config),
+        store: Arc::clone(&store),
+        auth: Arc::new(data_sentinel::server::AuthState::new(
+            &config,
+            data_sentinel::server::auth::hash_password(PASSWORD),
+            "agent-token".to_string(),
+        )),
+        ingest_stats: Arc::new(data_sentinel::server::ingest::IngestStats::default()),
+        webhook: None,
+        syslog_forward: data_sentinel::server::syslog_forward::ServerSyslogForwarder::spawn(
+            &config.syslog_forward,
+        ),
+        started_at: Instant::now(),
+        stopped: Arc::new(AtomicBool::new(false)),
+        config_path: dir.path().join("server.toml"),
+    });
+
+    // 写入 3 个文件（其中 file1 有 2 条命中，file2/file3 各 1 条命中）
+    let sample_finding = |path: &str, hash: &str, line: i64| IncomingFinding {
+        rule_id: "cn.mobile".to_string(),
+        rule_name: "手机号".to_string(),
+        category: "contact".to_string(),
+        severity: "high".to_string(),
+        masked: "138****0000".to_string(),
+        matched: String::new(),
+        file_name: path.rsplit('/').next().unwrap_or("a.txt").to_string(),
+        path: path.to_string(),
+        line,
+        column: 1,
+        snippet: "...".to_string(),
+        match_hash: hash.to_string(),
+        time: "2026-12-23T10:00:00Z".to_string(),
+    };
+    store.ingest(
+        &IncomingBatch {
+            agent_id: "a1".to_string(),
+            hostname: "host-a".to_string(),
+            username: "alice".to_string(),
+            platform: "linux".to_string(),
+            version: "0.3.3".to_string(),
+            rule_revision: 1,
+            findings: vec![
+                sample_finding("/tmp/file1.txt", "h1", 1),
+                sample_finding("/tmp/file1.txt", "h2", 2),
+                sample_finding("/tmp/file2.txt", "h3", 1),
+            ],
+        },
+        "127.0.0.1",
+    )?;
+    store.ingest(
+        &IncomingBatch {
+            agent_id: "a2".to_string(),
+            hostname: "host-b".to_string(),
+            username: "bob".to_string(),
+            platform: "linux".to_string(),
+            version: "0.3.3".to_string(),
+            rule_revision: 1,
+            findings: vec![sample_finding("/tmp/file3.txt", "h4", 1)],
+        },
+        "127.0.0.2",
+    )?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server_state = Arc::clone(&state);
+    let server = std::thread::spawn(move || {
+        for _ in 0..5 {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let state = Arc::clone(&server_state);
+            std::thread::spawn(move || http::handle_connection(stream, state));
+        }
+    });
+
+    let post_json = |path: &str, body: &str, cookie: Option<&str>| -> anyhow::Result<String> {
+        let mut stream = TcpStream::connect(address)?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let cookie_hdr = cookie
+            .map(|c| format!("Cookie: sentinel_session={c}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             {cookie_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response)?;
+        Ok(String::from_utf8_lossy(&response).into_owned())
+    };
+
+    // 1. 未登录禁止删除
+    let unauth = post_json(
+        "/api/events/delete",
+        r#"{"items":[{"agent_id":"a1","path":"/tmp/file1.txt"}]}"#,
+        None,
+    )?;
+    assert!(unauth.contains("401"), "未登录应返回 401：{unauth}");
+
+    // 2. 登录获取 cookie
+    let login = post_json(
+        "/api/login",
+        &format!(r#"{{"password":"{PASSWORD}"}}"#),
+        None,
+    )?;
+    let cookie = login
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once("sentinel_session="))
+        .and_then(|(_, rest)| rest.split(';').next())
+        .expect("应下发 session cookie")
+        .to_string();
+
+    // 3. 空参数校验 400
+    let empty_req = post_json("/api/events/delete", r#"{"items":[]}"#, Some(&cookie))?;
+    assert!(empty_req.contains("400"), "空参数应返回 400：{empty_req}");
+
+    // 4. 单选删除 file1（应删除 2 条底层命中）
+    let single = post_json(
+        "/api/events/delete",
+        r#"{"items":[{"agent_id":"a1","path":"/tmp/file1.txt"}]}"#,
+        Some(&cookie),
+    )?;
+    assert!(single.contains("200 OK"), "单选删除应成功：{single}");
+    assert!(single.contains("\"deleted\":2"), "file1 有 2 条记录：{single}");
+
+    // 5. 批量删除 file2 和 file3（应删除 2 条底层命中）
+    let batch = post_json(
+        "/api/events/delete",
+        r#"{"items":[{"agent_id":"a1","path":"/tmp/file2.txt"},{"agent_id":"a2","path":"/tmp/file3.txt"}]}"#,
+        Some(&cookie),
+    )?;
+    assert!(batch.contains("200 OK"), "批量删除应成功：{batch}");
+    assert!(batch.contains("\"deleted\":2"), "file2+file3 有 2 条记录：{batch}");
+
+    // 确认列表已清空，且未下发任何终端文件删除命令
+    let (groups, total, hits) = store.event_groups(&Default::default())?;
+    assert_eq!(total, 0);
+    assert_eq!(hits, 0);
+    assert!(groups.is_empty());
+    assert!(store.pending_commands_for_agent("a1")?.is_empty());
+    assert!(store.pending_commands_for_agent("a2")?.is_empty());
+
+    server.join().ok();
+    Ok(())
+}
+
+#[test]
+fn agent_auto_enrollment_and_hostname_reclaim() -> anyhow::Result<()> {
+    use data_sentinel::config::Config;
+    use data_sentinel::identity::Identity;
+    use data_sentinel::server::{config::ServerConfig, http, store::ServerStore};
+    use data_sentinel::store::Store;
+    use data_sentinel::sync::{effective_config, enrolled_token, ensure_enrolled, fetch_policy, EnrollState};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(ServerStore::open(&dir.path().join("server.sqlite"))?);
+    let mut config = ServerConfig::default();
+    config.storage.database = dir.path().join("server.sqlite");
+    let config = Arc::new(config);
+    const PASSWORD: &str = "enroll-test-pass";
+    const TOKEN: &str = "shared-enroll-token";
+    let state = Arc::new(data_sentinel::server::AppState {
+        config: Arc::clone(&config),
+        store: Arc::clone(&store),
+        auth: Arc::new(data_sentinel::server::AuthState::new(
+            &config,
+            data_sentinel::server::auth::hash_password(PASSWORD),
+            TOKEN.to_string(),
+        )),
+        ingest_stats: Arc::new(data_sentinel::server::ingest::IngestStats::default()),
+        webhook: None,
+        syslog_forward: data_sentinel::server::syslog_forward::ServerSyslogForwarder::spawn(
+            &config.syslog_forward,
+        ),
+        started_at: Instant::now(),
+        stopped: Arc::new(AtomicBool::new(false)),
+        config_path: dir.path().join("server.toml"),
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server_state = Arc::clone(&state);
+    let server = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let state = Arc::clone(&server_state);
+            std::thread::spawn(move || http::handle_connection(stream, state));
+        }
+    });
+
+    let mut client_cfg = Config::default();
+    client_cfg.server.enabled = true;
+    client_cfg.server.url = format!("http://{address}");
+    client_cfg.server.agent_token = String::new();
+
+    // 1. 首次上线申请：服务端登记为 pending，客户端尚未拿到 token
+    let client_store_1 = Store::open(&dir.path().join("client1.sqlite"))?;
+    let mut id1 = Identity {
+        agent_id: "new-agent-1".to_string(),
+        hostname: "WIN-PC-01".to_string(),
+        username: "alice".to_string(),
+        platform: "windows".to_string(),
+        version: "0.3.3".to_string(),
+        mac_addr: "00:1a:2b:3c:4d:5e".to_string(),
+    };
+    let res1 = ensure_enrolled(&client_cfg, &client_store_1, &mut id1)?;
+    assert_eq!(res1, Some(EnrollState::Pending));
+    assert!(enrolled_token(&client_store_1).is_none());
+
+    // 未审批前拉取策略应被拒绝（401）
+    assert!(fetch_policy(&client_cfg).is_err());
+
+    // 2. 管理员登录并在控制台确认绑定
+    let post_json = |path: &str, body: &str, cookie: Option<&str>| -> anyhow::Result<String> {
+        let mut stream = TcpStream::connect(address)?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let cookie_hdr = cookie
+            .map(|c| format!("Cookie: sentinel_session={c}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             {cookie_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response)?;
+        Ok(String::from_utf8_lossy(&response).into_owned())
+    };
+    let login = post_json(
+        "/api/login",
+        &format!(r#"{{"password":"{PASSWORD}"}}"#),
+        None,
+    )?;
+    let cookie = login
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once("sentinel_session="))
+        .and_then(|(_, rest)| rest.split(';').next())
+        .expect("应下发 session cookie")
+        .to_string();
+    let approve = post_json(
+        "/api/agents/approve",
+        r#"{"agent_id":"new-agent-1"}"#,
+        Some(&cookie),
+    )?;
+    assert!(approve.contains("200 OK"), "审批绑定应成功：{approve}");
+
+    // 3. 客户端轮询到 approved，自动保存 token 并可拉取策略
+    let res2 = ensure_enrolled(&client_cfg, &client_store_1, &mut id1)?;
+    assert_eq!(res2, Some(EnrollState::Approved));
+    assert_eq!(enrolled_token(&client_store_1).as_deref(), Some(TOKEN));
+    let eff1 = effective_config(&client_cfg, &client_store_1);
+    assert!(fetch_policy(&eff1)?.is_some());
+
+    // 4. 模拟系统还原：本地库清零、生成了新 agent_id，且主机名 + MAC 与原机一致
+    let client_store_2 = Store::open(&dir.path().join("client2.sqlite"))?;
+    let mut id2 = Identity {
+        agent_id: "restored-agent-2".to_string(),
+        hostname: "WIN-PC-01".to_string(),
+        username: "alice".to_string(),
+        platform: "windows".to_string(),
+        version: "0.3.3".to_string(),
+        mac_addr: "00-1A-2B-3C-4D-5E".to_string(),
+    };
+    let res3 = ensure_enrolled(&client_cfg, &client_store_2, &mut id2)?;
+    assert_eq!(res3, Some(EnrollState::Approved));
+    assert_eq!(id2.agent_id, "new-agent-1", "应自动复用原绑定终端 agent_id");
+    assert_eq!(enrolled_token(&client_store_2).as_deref(), Some(TOKEN));
+
+    // 5. 同主机名但 MAC 不同（如母盘克隆机）：绝不能重领，必须走独立审批
+    let client_store_3 = Store::open(&dir.path().join("client3.sqlite"))?;
+    let mut id3 = Identity {
+        agent_id: "cloned-agent-3".to_string(),
+        hostname: "WIN-PC-01".to_string(),
+        username: "bob".to_string(),
+        platform: "windows".to_string(),
+        version: "0.3.3".to_string(),
+        mac_addr: "aa:bb:cc:dd:ee:ff".to_string(),
+    };
+    let res4 = ensure_enrolled(&client_cfg, &client_store_3, &mut id3)?;
+    assert_eq!(res4, Some(EnrollState::Pending));
+    assert!(enrolled_token(&client_store_3).is_none());
+
+    server.join().ok();
+    Ok(())
+}

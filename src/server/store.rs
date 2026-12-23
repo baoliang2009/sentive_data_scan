@@ -97,7 +97,9 @@ CREATE TABLE IF NOT EXISTS agents (
     first_seen    INTEGER NOT NULL,
     last_seen     INTEGER NOT NULL,
     rule_revision INTEGER NOT NULL DEFAULT 0, -- 客户端当前应用的规则版本
-    remote_addr   TEXT NOT NULL DEFAULT ''
+    remote_addr   TEXT NOT NULL DEFAULT '',
+    auth_status   TEXT NOT NULL DEFAULT 'approved', -- pending / approved / rejected
+    mac_addr      TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_agents_host ON agents(hostname);
@@ -237,6 +239,14 @@ pub struct AdminUser {
 /// 但控制台按「终端 + 文件」聚合成一条记录，避免一个含上百个手机号的文件
 /// 在列表里刷出上百行。`rule_count` / `hit_count` 说明该文件有多少种规则、
 /// 多少处命中，点开明细可看到逐条命中。
+/// 告警日志删除目标（按终端与文件路径聚合维度）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct EventDeleteTarget {
+    pub agent_id: String,
+    #[serde(default)]
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EventGroup {
     pub agent_id: String,
@@ -365,6 +375,16 @@ pub struct Agent {
     pub last_seen: i64,
     pub rule_revision: i64,
     pub remote_addr: String,
+    pub auth_status: String,
+    pub mac_addr: String,
+}
+
+/// 客户端自动申请上线结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnrollOutcome {
+    Pending,
+    Approved { agent_id: String },
+    Rejected,
 }
 
 /// 客户端上报的告警载荷（syslog MSG 的 JSON，或 HTTP 批量上报）。
@@ -538,6 +558,8 @@ impl ServerStore {
             "ALTER TABLE agent_commands ADD COLUMN payload TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE agent_commands ADD COLUMN claimed_at INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE agent_commands ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE agents ADD COLUMN auth_status TEXT NOT NULL DEFAULT 'approved'",
+            "ALTER TABLE agents ADD COLUMN mac_addr TEXT NOT NULL DEFAULT ''",
         ] {
             if let Err(error) = conn.execute(sql, []) {
                 let message = error.to_string();
@@ -700,7 +722,7 @@ impl ServerStore {
     pub fn agents(&self) -> Result<Vec<Agent>> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, hostname, username, platform, version, first_seen, last_seen, rule_revision, remote_addr
+            "SELECT id, hostname, username, platform, version, first_seen, last_seen, rule_revision, remote_addr, auth_status, mac_addr
              FROM agents ORDER BY last_seen DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -714,9 +736,199 @@ impl ServerStore {
                 last_seen: row.get(6)?,
                 rule_revision: row.get(7)?,
                 remote_addr: row.get(8)?,
+                auth_status: row.get(9)?,
+                mac_addr: row.get(10)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// 客户端免配自动上线申请与状态轮询。
+    ///
+    /// - 新终端首次上线登记为 `pending`，等待控制台管理员点击确认绑定；
+    /// - 已绑定设备（`approved`）在自动还原系统重启后若生成新 `agent_id`，
+    ///   只有当 `hostname` **与** `mac_addr` 同时匹配已绑定设备时才自动重领原 `agent_id` 与共享 Token，
+    ///   避免同名主机串号。
+    #[allow(clippy::too_many_arguments)]
+    pub fn enroll_agent(
+        &self,
+        agent_id: &str,
+        hostname: &str,
+        username: &str,
+        platform: &str,
+        version: &str,
+        mac_addr: &str,
+        remote_addr: &str,
+    ) -> Result<EnrollOutcome> {
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            anyhow::bail!("agent_id 不能为空");
+        }
+        let hostname = if hostname.trim().is_empty() {
+            "unknown"
+        } else {
+            hostname.trim()
+        };
+        let username = username.trim();
+        let platform = platform.trim();
+        let version = version.trim();
+        let mac_addr = crate::identity::normalize_mac(mac_addr).unwrap_or_default();
+        let now = crate::util::now_ts();
+
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT auth_status FROM agents WHERE id = ?1",
+                params![agent_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        match existing.as_deref() {
+            Some("approved") => {
+                tx.execute(
+                    "UPDATE agents SET hostname = ?2,
+                        username = CASE WHEN ?3 = '' THEN username ELSE ?3 END,
+                        platform = CASE WHEN ?4 = '' THEN platform ELSE ?4 END,
+                        version = CASE WHEN ?5 = '' THEN version ELSE ?5 END,
+                        mac_addr = CASE WHEN ?6 = '' THEN mac_addr ELSE ?6 END,
+                        last_seen = ?7,
+                        remote_addr = ?8
+                     WHERE id = ?1",
+                    params![
+                        agent_id,
+                        hostname,
+                        username,
+                        platform,
+                        version,
+                        mac_addr,
+                        now,
+                        remote_addr
+                    ],
+                )?;
+                tx.commit()?;
+                return Ok(EnrollOutcome::Approved {
+                    agent_id: agent_id.to_string(),
+                });
+            }
+            Some("rejected") => {
+                tx.execute(
+                    "UPDATE agents SET last_seen = ?2, remote_addr = ?3 WHERE id = ?1",
+                    params![agent_id, now, remote_addr],
+                )?;
+                tx.commit()?;
+                return Ok(EnrollOutcome::Rejected);
+            }
+            Some(_) => {
+                tx.execute(
+                    "UPDATE agents SET hostname = ?2,
+                        username = CASE WHEN ?3 = '' THEN username ELSE ?3 END,
+                        platform = CASE WHEN ?4 = '' THEN platform ELSE ?4 END,
+                        version = CASE WHEN ?5 = '' THEN version ELSE ?5 END,
+                        mac_addr = CASE WHEN ?6 = '' THEN mac_addr ELSE ?6 END,
+                        last_seen = ?7,
+                        remote_addr = ?8
+                     WHERE id = ?1",
+                    params![
+                        agent_id,
+                        hostname,
+                        username,
+                        platform,
+                        version,
+                        mac_addr,
+                        now,
+                        remote_addr
+                    ],
+                )?;
+                tx.commit()?;
+                return Ok(EnrollOutcome::Pending);
+            }
+            None => {}
+        }
+
+        // 未找到当前 agent_id：仅当主机名有效且 MAC 地址非空时，按「主机名 + MAC」联合匹配已绑定设备自动重领。
+        if !hostname.eq_ignore_ascii_case("unknown") && !mac_addr.is_empty() {
+            let approved_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM agents
+                     WHERE LOWER(hostname) = LOWER(?1)
+                       AND LOWER(mac_addr) = LOWER(?2)
+                       AND auth_status = 'approved'
+                     ORDER BY last_seen DESC LIMIT 1",
+                    params![hostname, mac_addr],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(canonical_id) = approved_id {
+                tx.execute(
+                    "UPDATE agents SET
+                        username = CASE WHEN ?2 = '' THEN username ELSE ?2 END,
+                        platform = CASE WHEN ?3 = '' THEN platform ELSE ?3 END,
+                        version = CASE WHEN ?4 = '' THEN version ELSE ?4 END,
+                        last_seen = ?5,
+                        remote_addr = ?6
+                     WHERE id = ?1",
+                    params![canonical_id, username, platform, version, now, remote_addr],
+                )?;
+                tx.commit()?;
+                return Ok(EnrollOutcome::Approved {
+                    agent_id: canonical_id,
+                });
+            }
+        }
+
+        let pending_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM agents WHERE auth_status = 'pending'",
+            [],
+            |row| row.get(0),
+        )?;
+        if pending_count >= 5000 {
+            anyhow::bail!("待绑定终端队列已满，请先处理控制台待绑定终端");
+        }
+
+        tx.execute(
+            "INSERT INTO agents(id, hostname, username, platform, version, first_seen, last_seen, rule_revision, remote_addr, auth_status, mac_addr)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6, 0, ?7, 'pending', ?8)",
+            params![
+                agent_id,
+                hostname,
+                username,
+                platform,
+                version,
+                now,
+                remote_addr,
+                mac_addr
+            ],
+        )?;
+        tx.commit()?;
+        Ok(EnrollOutcome::Pending)
+    }
+
+    /// 批量或单个更新终端绑定状态（`approved` / `rejected`）。
+    pub fn set_agents_auth_status(&self, ids: &[String], status: &str) -> Result<u64> {
+        if !matches!(status, "approved" | "rejected") {
+            anyhow::bail!("不支持的绑定状态：{status}");
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare("UPDATE agents SET auth_status = ?1 WHERE id = ?2")?;
+            for id in ids {
+                let id = id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                updated += stmt.execute(params![status, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated as u64)
     }
 
     pub fn delete_agent(&self, agent_id: &str) -> Result<()> {
@@ -738,6 +950,37 @@ impl ServerStore {
         tx.execute("DELETE FROM agents WHERE id = ?1", params![agent_id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// 批量或单条删除服务端告警日志（仅删除 `events` 表记录，不下发终端文件删除指令）。
+    pub fn delete_events(&self, groups: &[EventDeleteTarget], ids: &[i64]) -> Result<u64> {
+        if groups.is_empty() && ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut deleted = 0usize;
+        if !groups.is_empty() {
+            let mut stmt =
+                tx.prepare("DELETE FROM events WHERE agent_id = ?1 AND path = ?2")?;
+            for item in groups {
+                let agent_id = item.agent_id.trim();
+                if agent_id.is_empty() {
+                    continue;
+                }
+                deleted += stmt.execute(params![agent_id, item.path])?;
+            }
+        }
+        if !ids.is_empty() {
+            let mut stmt = tx.prepare("DELETE FROM events WHERE id = ?1")?;
+            for &id in ids {
+                if id > 0 {
+                    deleted += stmt.execute(params![id])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(deleted as u64)
     }
 
     // ------------------------------------------------------------- events --

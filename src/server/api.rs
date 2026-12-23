@@ -121,6 +121,50 @@ fn authorize_agent(auth: &AuthState, request: &Request) -> bool {
 
 pub fn handle_agent(request: &Request, state: &AppState) -> (u16, &'static str, Vec<u8>) {
     match (request.method.as_str(), request.path.as_str()) {
+        // 客户端免配自动上线申请与状态轮询（无需预先携带 Agent Token）。
+        ("POST", "/api/agent/enroll") => {
+            let body = match request.json() {
+                Ok(body) => body,
+                Err(error) => return error_response(400, error),
+            };
+            let agent_id = body
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if agent_id.is_empty() {
+                return error_response(400, "缺少 agent_id");
+            }
+            let hostname = body.get("hostname").and_then(Value::as_str).unwrap_or("");
+            let username = body.get("username").and_then(Value::as_str).unwrap_or("");
+            let platform = body.get("platform").and_then(Value::as_str).unwrap_or("");
+            let version = body.get("version").and_then(Value::as_str).unwrap_or("");
+            let mac_addr = body.get("mac_addr").and_then(Value::as_str).unwrap_or("");
+            match state.store.enroll_agent(
+                agent_id,
+                hostname,
+                username,
+                platform,
+                version,
+                mac_addr,
+                &request.remote,
+            ) {
+                Ok(crate::server::store::EnrollOutcome::Approved { agent_id: canonical }) => {
+                    ok(json!({
+                        "status": "approved",
+                        "agent_id": canonical,
+                        "agent_token": state.auth.agent_token,
+                    }))
+                }
+                Ok(crate::server::store::EnrollOutcome::Pending) => {
+                    ok(json!({ "status": "pending" }))
+                }
+                Ok(crate::server::store::EnrollOutcome::Rejected) => {
+                    ok(json!({ "status": "rejected" }))
+                }
+                Err(error) => error_response(400, format!("{error:#}")),
+            }
+        }
         // 拉取当前生效规则。允许匿名仅在显式配置时放开。
         ("GET", "/api/agent/rules") => {
             if !state.auth.allow_anonymous_rules && !authorize_agent(&state.auth, request) {
@@ -415,10 +459,67 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
             enqueue_event_file_action(request, state, actor, "decrypt_file")
         }
 
+        ("POST", "/api/events/delete") => {
+            let body = match request.json() {
+                Ok(body) => body,
+                Err(error) => return error_response(400, error),
+            };
+            let items: Vec<crate::server::store::EventDeleteTarget> = match body.get("items") {
+                Some(val) if !val.is_null() => match serde_json::from_value(val.clone()) {
+                    Ok(items) => items,
+                    Err(error) => {
+                        return error_response(400, format!("items 参数格式错误：{error}"));
+                    }
+                },
+                _ => Vec::new(),
+            };
+            let ids: Vec<i64> = match body.get("ids") {
+                Some(val) if !val.is_null() => match serde_json::from_value(val.clone()) {
+                    Ok(ids) => ids,
+                    Err(error) => {
+                        return error_response(400, format!("ids 参数格式错误：{error}"));
+                    }
+                },
+                _ => Vec::new(),
+            };
+            if items.is_empty() && ids.is_empty() {
+                return error_response(400, "请选择要删除的告警日志");
+            }
+            if items.len() + ids.len() > 1000 {
+                return error_response(400, "单次最多删除 1000 条告警记录");
+            }
+            if items.iter().any(|item| item.agent_id.trim().is_empty()) {
+                return error_response(400, "items 中缺少 agent_id");
+            }
+            match state.store.delete_events(&items, &ids) {
+                Ok(deleted) => {
+                    let _ = state.store.record_audit(
+                        actor,
+                        "delete_events",
+                        &format!(
+                            "deleted={deleted} groups={} ids={}",
+                            items.len(),
+                            ids.len()
+                        ),
+                    );
+                    ok(json!({ "ok": true, "deleted": deleted }))
+                }
+                Err(error) => fail(error),
+            }
+        }
+
         ("GET", "/api/agents") => match state.store.agents() {
             Ok(agents) => ok(json!({ "items": agents })),
             Err(error) => fail(error),
         },
+
+        ("POST", "/api/agents/approve") => {
+            update_agents_auth_status(request, state, actor, "approved")
+        }
+
+        ("POST", "/api/agents/reject") => {
+            update_agents_auth_status(request, state, actor, "rejected")
+        }
 
         ("POST", "/api/agents/stop") => enqueue_agent_action(request, state, actor, "stop"),
 
@@ -881,6 +982,47 @@ fn enqueue_event_file_action(
     };
     match state.store.enqueue_file_action(event_id, action, actor) {
         Ok(cmd) => ok(json!({ "ok": true, "command": cmd })),
+        Err(error) => error_response(400, format!("{error:#}")),
+    }
+}
+
+fn update_agents_auth_status(
+    request: &Request,
+    state: &AppState,
+    actor: &str,
+    status: &str,
+) -> super::http::Response {
+    let body = match request.json() {
+        Ok(body) => body,
+        Err(error) => return error_response(400, error),
+    };
+    let mut ids: Vec<String> = match body.get("ids") {
+        Some(val) if !val.is_null() => match serde_json::from_value(val.clone()) {
+            Ok(ids) => ids,
+            Err(error) => return error_response(400, format!("ids 参数格式错误：{error}")),
+        },
+        _ => Vec::new(),
+    };
+    if let Some(single) = body.get("agent_id").and_then(Value::as_str) {
+        if !single.trim().is_empty() {
+            ids.push(single.trim().to_string());
+        }
+    }
+    if ids.is_empty() {
+        return error_response(400, "请选择要操作的终端");
+    }
+    match state.store.set_agents_auth_status(&ids, status) {
+        Ok(updated) => {
+            let action = if status == "approved" {
+                "approve_agents"
+            } else {
+                "reject_agents"
+            };
+            let _ = state
+                .store
+                .record_audit(actor, action, &format!("updated={updated} ids={}", ids.len()));
+            ok(json!({ "ok": true, "updated": updated }))
+        }
         Err(error) => error_response(400, format!("{error:#}")),
     }
 }

@@ -21,23 +21,25 @@ pub struct Identity {
     pub username: String,
     pub platform: String,
     pub version: String,
+    pub mac_addr: String,
 }
 
 impl Identity {
     /// 读取（必要时生成）本机身份。
     pub fn load_or_create(store: &Store, config: &Config) -> Result<Self> {
-        let agent_id = match store.get_meta(AGENT_ID_KEY)? {
-            Some(existing) if !existing.trim().is_empty() => existing.trim().to_string(),
-            _ => {
-                let generated = generate_agent_id(&config.database_path());
-                store.set_meta(AGENT_ID_KEY, &generated)?;
-                generated
-            }
-        };
         let hostname = if config.syslog.hostname.trim().is_empty() {
             crate::mdns::local_hostname()
         } else {
             config.syslog.hostname.trim().to_string()
+        };
+        let mac_addr = read_primary_mac();
+        let agent_id = match store.get_meta(AGENT_ID_KEY)? {
+            Some(existing) if !existing.trim().is_empty() => existing.trim().to_string(),
+            _ => {
+                let generated = generate_agent_id(&config.database_path(), &hostname, &mac_addr);
+                store.set_meta(AGENT_ID_KEY, &generated)?;
+                generated
+            }
         };
         Ok(Self {
             agent_id,
@@ -45,6 +47,7 @@ impl Identity {
             username: current_username(),
             platform: platform_name(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            mac_addr,
         })
     }
 
@@ -61,6 +64,7 @@ impl Identity {
             username: current_username(),
             platform: platform_name(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            mac_addr: String::new(),
         }
     }
 
@@ -72,18 +76,25 @@ impl Identity {
             username: current_username(),
             platform: platform_name(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            mac_addr: String::new(),
         }
     }
 }
 
 /// 生成 32 字节（64 位 hex）的终端 ID。
 ///
-/// 优先基于操作系统持久机器标识（`machine-id` / `MachineGuid` / `IOPlatformUUID`）与
-/// 本地库路径派生，确保在系统盘自动还原清空本地库后同一终端仍保持相同 `agent_id`；
-/// 读取不到机器标识时回退到系统随机熵源。
-fn generate_agent_id(db_path: &std::path::Path) -> String {
+/// 优先基于「主机名 + 网卡 MAC 地址」与本地库路径派生，避免母盘克隆导致不同机器
+/// 主机名或系统 UUID 冲突，同时确保系统盘自动还原清空本地库后同一终端仍生成相同 `agent_id`；
+/// 读取不到有效 MAC 时回退到操作系统机器标识或随机熵源。
+fn generate_agent_id(db_path: &std::path::Path, hostname: &str, mac_addr: &str) -> String {
+    let path_key = crate::util::path_to_key(db_path);
+    let host_norm = hostname.trim().to_ascii_lowercase();
+    if !mac_addr.trim().is_empty() && !host_norm.is_empty() && host_norm != "unknown" {
+        return crate::util::sha256_hex_str(&format!(
+            "datasentinel-agent-v2:{host_norm}|{mac_addr}|{path_key}"
+        ));
+    }
     if let Some(machine_id) = read_machine_id() {
-        let path_key = crate::util::path_to_key(db_path);
         return crate::util::sha256_hex_str(&format!(
             "datasentinel-agent-v1:{machine_id}|{path_key}"
         ));
@@ -173,6 +184,107 @@ fn read_machine_id() -> Option<String> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn read_machine_id() -> Option<String> {
     None
+}
+
+/// 规范化 6 字节 MAC 地址为小写冒号分隔（例如 `00:1a:2b:3c:4d:5e`），并过滤全零和广播地址。
+pub fn normalize_mac(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().replace('-', ":");
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return None;
+    }
+    let normalized = parts.join(":").to_ascii_lowercase();
+    if normalized == "00:00:00:00:00:00" || normalized == "ff:ff:ff:ff:ff:ff" {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn finalize_mac_list(mut macs: Vec<String>) -> String {
+    macs.sort();
+    macs.dedup();
+    macs.into_iter().next().unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn read_primary_mac() -> String {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return String::new();
+    };
+    let mut physical = Vec::new();
+    let mut fallback = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "lo" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(raw) = std::fs::read_to_string(path.join("address")) else {
+            continue;
+        };
+        let Some(mac) = normalize_mac(&raw) else {
+            continue;
+        };
+        if path.join("device").exists() {
+            physical.push(mac);
+        } else {
+            fallback.push(mac);
+        }
+    }
+    let chosen = if physical.is_empty() { fallback } else { physical };
+    finalize_mac_list(chosen)
+}
+
+#[cfg(target_os = "macos")]
+fn read_primary_mac() -> String {
+    let Ok(output) = std::process::Command::new("ifconfig").output() else {
+        return String::new();
+    };
+    if !output.status.success() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut macs = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("ether ") {
+            if let Some(token) = rest.split_whitespace().next() {
+                if let Some(mac) = normalize_mac(token) {
+                    macs.push(mac);
+                }
+            }
+        }
+    }
+    finalize_mac_list(macs)
+}
+
+#[cfg(target_os = "windows")]
+fn read_primary_mac() -> String {
+    use std::os::windows::process::CommandExt;
+    let Ok(output) = std::process::Command::new("getmac")
+        .args(["/fo", "csv", "/nh"])
+        .creation_flags(0x0800_0000)
+        .output()
+    else {
+        return String::new();
+    };
+    if !output.status.success() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut macs = Vec::new();
+    for line in text.lines() {
+        let first = line.split(',').next().unwrap_or("").trim().trim_matches('"');
+        if let Some(mac) = normalize_mac(first) {
+            macs.push(mac);
+        }
+    }
+    finalize_mac_list(macs)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn read_primary_mac() -> String {
+    String::new()
 }
 
 fn read_random(len: usize) -> std::io::Result<Vec<u8>> {

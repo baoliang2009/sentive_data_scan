@@ -307,6 +307,7 @@ fn finding_payload_carries_agent_identity() -> anyhow::Result<()> {
             username: "alice".to_string(),
             platform: "macos-aarch64".to_string(),
             version: "9.9.9".to_string(),
+            mac_addr: String::new(),
         },
     )
     .expect("sender");
@@ -370,6 +371,7 @@ fn heartbeat_registers_agent_without_any_finding() -> anyhow::Result<()> {
             username: "bob".to_string(),
             platform: "linux-x86_64".to_string(),
             version: "0.3.0".to_string(),
+            mac_addr: String::new(),
         },
     )
     .expect("sender");

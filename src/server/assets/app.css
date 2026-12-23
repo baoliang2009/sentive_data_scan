@@ -3267,13 +3267,14 @@ table.grid.grid-fixed tbody tr.event-row:hover td {
   background: #f3f7ff;
 }
 
+.col-check { width: 38px; text-align: center; }
 .col-time { width: 118px; }
 .col-user { width: 130px; }
 .col-sev { width: 106px; }
 .col-rule { width: 150px; }
 .col-file { width: 240px; }
 .col-match { width: 260px; }
-.col-actions { width: 185px; }
+.col-actions { width: 225px; }
 
 .ellipsis {
   display: block;

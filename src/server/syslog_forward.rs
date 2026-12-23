@@ -141,6 +141,7 @@ fn build_sender(cfg: &SyslogForwardConfig) -> Option<SyslogSender> {
         username: String::new(),
         platform: crate::identity::platform_name(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        mac_addr: String::new(),
     };
     SyslogSender::from_config_with_identity(&syslog_cfg, identity)
 }

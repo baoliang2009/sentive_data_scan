@@ -776,9 +776,7 @@ impl Forwarder {
         }
         let sender = SyslogSender::from_config_with_identity(config, identity.clone());
         let has_http = full_config.as_ref().is_some_and(|cfg| {
-            cfg.server.enabled
-                && !cfg.server.agent_token.trim().is_empty()
-                && (!cfg.server.url.trim().is_empty() || cfg.syslog.uses_mdns())
+            cfg.server.enabled && (!cfg.server.url.trim().is_empty() || cfg.syslog.uses_mdns())
         });
         if sender.is_none() && !has_http {
             return None;
@@ -819,8 +817,20 @@ impl Forwarder {
                         // 下一轮会重试，不该污染告警外发的统计。
                         Job::Heartbeat => {
                             if let Some(cfg) = &full_config {
-                                let hb = build_incoming_batch(cfg, &identity, None, &[]);
-                                match crate::sync::report_events_http(cfg, &hb) {
+                                let eff = store
+                                    .as_ref()
+                                    .map(|s| crate::sync::effective_config(cfg, s))
+                                    .unwrap_or_else(|| cfg.clone());
+                                let mut cur_id = identity.clone();
+                                if let Some(s) = &store {
+                                    if let Ok(Some(saved_id)) = s.get_meta("agent_id") {
+                                        if !saved_id.trim().is_empty() {
+                                            cur_id.agent_id = saved_id.trim().to_string();
+                                        }
+                                    }
+                                }
+                                let hb = build_incoming_batch(&eff, &cur_id, None, &[]);
+                                match crate::sync::report_events_http(&eff, &hb) {
                                     Ok(Some(_)) => continue,
                                     Ok(None) => {}
                                     Err(error) => {
@@ -843,9 +853,21 @@ impl Forwarder {
                                 continue;
                             }
                             if let Some(cfg) = &full_config {
+                                let eff = store
+                                    .as_ref()
+                                    .map(|s| crate::sync::effective_config(cfg, s))
+                                    .unwrap_or_else(|| cfg.clone());
+                                let mut cur_id = identity.clone();
+                                if let Some(s) = &store {
+                                    if let Ok(Some(saved_id)) = s.get_meta("agent_id") {
+                                        if !saved_id.trim().is_empty() {
+                                            cur_id.agent_id = saved_id.trim().to_string();
+                                        }
+                                    }
+                                }
                                 let batch =
-                                    build_incoming_batch(cfg, &identity, Some(&path), &qualifying);
-                                match crate::sync::report_events_http(cfg, &batch) {
+                                    build_incoming_batch(&eff, &cur_id, Some(&path), &qualifying);
+                                match crate::sync::report_events_http(&eff, &batch) {
                                     Ok(Some(target)) => {
                                         let count = qualifying.len();
                                         if let Some(store) = &store {
