@@ -1964,10 +1964,13 @@
       '</div><div class="stat-hint">' +
       esc(((ingest.allow_cidrs || []).join(', ') || '未配置')) +
       '</div></div>' +
-      '<div class="stat-card"><div class="stat-label">告警保留</div>' +
-      '<div class="stat-value" style="font-size:18px">' +
-      (config.retention_days || 0) +
-      ' 天</div><div class="stat-hint">0 表示永久保留</div></div>' +
+      '<div class="stat-card"><div class="stat-label">告警日志保留时间（天）</div>' +
+      '<div style="display:flex;gap:8px;align-items:center;margin-top:6px">' +
+      '<input class="input" id="retention-days-input" type="number" min="0" max="3650" style="width:100px" value="' +
+      esc(String(config.retention_days == null ? 180 : config.retention_days)) +
+      '">' +
+      '<button class="btn btn-sm btn-primary" data-action="save-retention">保存</button>' +
+      '</div><div class="stat-hint" id="retention-save-hint">默认 180 天，0 为永久；超过时间自动删除最早一天日志</div></div>' +
       '</div></section>' +
       '<section class="card"><div class="card-head"><div><h2>接入地址</h2>' +
       '<div class="small muted" style="margin-top:2px">客户端两种接入方式：mDNS 自动发现，或手填静态地址</div></div></div>' +
@@ -2388,6 +2391,33 @@
           })
           .catch(showError);
         break;
+      case 'save-retention': {
+        var retInput = $('#retention-days-input');
+        var rawDays = retInput ? Number(String(retInput.value).trim()) : NaN;
+        if (isNaN(rawDays) || rawDays < 0 || rawDays > 3650 || Math.floor(rawDays) !== rawDays) {
+          toast('保留天数需为 0–3650 的整数', { type: 'error' });
+          break;
+        }
+        var retBtn = actionEl;
+        retBtn.disabled = true;
+        api('/api/retention', { method: 'POST', body: { event_days: rawDays } })
+          .then(function (resp) {
+            if (state.config && resp) {
+              state.config.retention_days = resp.retention_days;
+            }
+            var hint = $('#retention-save-hint');
+            if (hint) {
+              hint.textContent = '✓ 已保存并热生效（' + resp.retention_days + ' 天）';
+              hint.style.color = 'var(--success)';
+            }
+            toast('告警日志保留时间已更新为 ' + resp.retention_days + ' 天');
+          })
+          .catch(showError)
+          .finally(function () {
+            retBtn.disabled = false;
+          });
+        break;
+      }
       case 'save-syslog-forward': {
         var sfBtn = actionEl;
         var sfStatus = $('#sf-save-status');

@@ -18,8 +18,8 @@ pub mod tls;
 pub mod webhook;
 
 use std::net::TcpListener;
-use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -99,15 +99,31 @@ pub struct AppState {
     pub started_at: Instant,
     pub stopped: Arc<AtomicBool>,
     pub config_path: PathBuf,
+    pub retention_days: AtomicU64,
 }
 
 /// 启动服务端：加载配置、初始化凭据、拉起监听。
 pub fn run(config_path: Option<PathBuf>) -> Result<()> {
     let (mut config, path) = ServerConfig::load(config_path.as_deref())?;
+    let lock_dir = lock_dir_for(&config);
+    let _instance_guard = match crate::instance::acquire_named(&lock_dir, "sentinel-server") {
+        Ok(crate::instance::Acquire::Acquired(guard)) => Some(guard),
+        Ok(crate::instance::Acquire::Busy(info)) => {
+            anyhow::bail!(
+                "已有 sentinel-server 实例在运行{}，本进程拒绝重复启动（单实例锁定）。",
+                info.describe()
+            );
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "获取服务端单实例锁失败，继续启动");
+            None
+        }
+    };
     let (password_hash, agent_token, token_generated) = ensure_credentials(&mut config, &path)?;
 
     let store = Arc::new(ServerStore::open(&config.database_path())?);
     store.ensure_default_admin(&config.auth.admins, &password_hash)?;
+    ensure_server_autostart(&path, &lock_dir);
     let auth = Arc::new(AuthState::with_store(
         &config,
         password_hash,
@@ -137,24 +153,8 @@ pub fn run(config_path: Option<PathBuf>) -> Result<()> {
     }
     println!();
 
-    // 保留期清理：启动时清一次，之后每小时一次。
-    if config.retention.event_days > 0 {
-        let cutoff =
-            crate::util::now_ts() - (config.retention.event_days as i64).saturating_mul(86_400);
-        match store.purge_old_data(cutoff, RETAIN_RULE_REVISIONS) {
-            Ok(report) if report.total() > 0 => {
-                tracing::info!(
-                    events = report.events,
-                    audit = report.audit,
-                    rule_sets = report.rule_sets,
-                    agents = report.agents,
-                    "已按保留期清理过期数据"
-                );
-            }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(error = %error, "按保留期清理失败"),
-        }
-    }
+    // 保留期清理：启动时清一次（超过保留天数仅自动删除最早一天的日志），之后每小时一次。
+    run_retention_cycle(&store, config.retention.event_days);
 
     let config = Arc::new(config);
 
@@ -202,6 +202,7 @@ pub fn run(config_path: Option<PathBuf>) -> Result<()> {
         started_at: Instant::now(),
         stopped: Arc::new(AtomicBool::new(false)),
         config_path: path,
+        retention_days: AtomicU64::new(config.retention.event_days),
     });
 
     start_retention_worker(Arc::clone(&state));
@@ -311,6 +312,33 @@ fn start_advertiser(config: &ServerConfig) -> Option<crate::mdns::Advertiser> {
     }
 }
 
+/// 服务端锁文件及自启禁用标记所在目录（与数据库同目录）。
+pub fn lock_dir_for(config: &ServerConfig) -> PathBuf {
+    config
+        .database_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn autostart_disabled_flag(lock_dir: &Path) -> PathBuf {
+    lock_dir.join(".server_autostart_disabled")
+}
+
+fn ensure_server_autostart(config_path: &Path, lock_dir: &Path) {
+    if autostart_disabled_flag(lock_dir).exists() || crate::autostart::is_server_installed() {
+        return;
+    }
+    match crate::autostart::install_server(config_path, false) {
+        Ok(()) => {
+            tracing::info!("已自动为 sentinel-server 建立系统开机自启动任务");
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "自动建立服务端开机自启任务失败，可稍后通过 `sentinel-server autostart install` 手动配置");
+        }
+    }
+}
+
 /// 确定凭据：不再生成一次性随机管理口令（默认由数据库初始化 admin/admin123），仅按需生成 Agent Token。
 fn ensure_credentials(
     config: &mut ServerConfig,
@@ -340,32 +368,33 @@ fn write_back_token(path: &std::path::Path, token: &str) -> Result<()> {
     Ok(())
 }
 
+fn run_retention_cycle(store: &ServerStore, retention_days: u64) {
+    if retention_days == 0 {
+        return;
+    }
+    match store.purge_oldest_expired_event_day(retention_days) {
+        Ok(removed) if removed > 0 => {
+            tracing::info!(
+                retention_days,
+                events = removed,
+                "已自动删除超过保留期的最早一天告警日志"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "按保留期删除最早一天日志失败"),
+    }
+}
+
 fn start_retention_worker(state: Arc<AppState>) {
     std::thread::Builder::new()
         .name("sentinel-retention".into())
         .spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(3600));
-            if state.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            if state.stopped.load(Ordering::Relaxed) {
                 break;
             }
-            if state.config.retention.event_days == 0 {
-                continue;
-            }
-            let cutoff = crate::util::now_ts()
-                - (state.config.retention.event_days as i64).saturating_mul(86_400);
-            match state.store.purge_old_data(cutoff, RETAIN_RULE_REVISIONS) {
-                Ok(report) if report.total() > 0 => {
-                    tracing::info!(
-                        events = report.events,
-                        audit = report.audit,
-                        rule_sets = report.rule_sets,
-                        agents = report.agents,
-                        "已按保留期清理过期数据"
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => tracing::warn!(error = %error, "按保留期清理失败"),
-            }
+            let days = state.retention_days.load(Ordering::Relaxed);
+            run_retention_cycle(&state.store, days);
         })
         .ok();
 }

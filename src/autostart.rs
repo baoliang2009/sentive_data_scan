@@ -2,28 +2,82 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
-const SERVICE_NAME: &str = "data-sentinel.service";
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const LAUNCH_LABEL: &str = "com.datasentinel.scanner";
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-const WINDOWS_TASK: &str = "DataSentinel";
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct AutostartSpec {
+    service_name: &'static str,
+    desktop_name: &'static str,
+    desktop_title: &'static str,
+    desktop_comment: &'static str,
+    systemd_desc: &'static str,
+    launch_label: &'static str,
+    windows_task: &'static str,
+    vbs_name: &'static str,
+    log_subdir: &'static str,
+    is_server: bool,
+}
+
+const CLIENT_SPEC: AutostartSpec = AutostartSpec {
+    service_name: "data-sentinel.service",
+    desktop_name: "data-sentinel.desktop",
+    desktop_title: "DataSentinel",
+    desktop_comment: "本地敏感数据扫描与落盘监控",
+    systemd_desc: "DataSentinel sensitive data scanner",
+    launch_label: "com.datasentinel.scanner",
+    windows_task: "DataSentinel",
+    vbs_name: "launch-daemon.vbs",
+    log_subdir: "DataSentinel",
+    is_server: false,
+};
+
+const SERVER_SPEC: AutostartSpec = AutostartSpec {
+    service_name: "data-sentinel-server.service",
+    desktop_name: "data-sentinel-server.desktop",
+    desktop_title: "DataSentinel Server",
+    desktop_comment: "数据哨兵集中管理服务端",
+    systemd_desc: "DataSentinel central server",
+    launch_label: "com.datasentinel.server",
+    windows_task: "DataSentinelServer",
+    vbs_name: "launch-server.vbs",
+    log_subdir: "DataSentinelServer",
+    is_server: true,
+};
 
 pub fn install(config_path: &Path) -> Result<()> {
-    imp::install(config_path)
+    imp::install(config_path, &CLIENT_SPEC, true)
 }
 
 pub fn uninstall() -> Result<()> {
-    imp::uninstall()
+    imp::uninstall(&CLIENT_SPEC)
 }
 
 pub fn status() -> Result<String> {
-    imp::status()
+    imp::status(&CLIENT_SPEC)
 }
 
-/// 检查当前是否已安装开机自启项。
+/// 检查客户端当前是否已安装开机自启项。
 pub fn is_installed() -> bool {
     status()
+        .map(|text| text.contains("已安装"))
+        .unwrap_or(false)
+}
+
+/// 安装服务端开机自启任务；`activate_now` 为 `false` 时仅写入并启用自启配置，不立即拉起后台进程。
+pub fn install_server(config_path: &Path, activate_now: bool) -> Result<()> {
+    imp::install(config_path, &SERVER_SPEC, activate_now)
+}
+
+pub fn uninstall_server() -> Result<()> {
+    imp::uninstall(&SERVER_SPEC)
+}
+
+pub fn status_server() -> Result<String> {
+    imp::status(&SERVER_SPEC)
+}
+
+/// 检查服务端当前是否已安装开机自启项。
+pub fn is_server_installed() -> bool {
+    status_server()
         .map(|text| text.contains("已安装"))
         .unwrap_or(false)
 }
@@ -65,25 +119,35 @@ mod imp {
 
     use anyhow::{Context, Result};
 
-    use super::{config_absolute, exe_path, SERVICE_NAME};
+    use super::{config_absolute, exe_path, AutostartSpec};
     use crate::config::ensure_private_dir;
 
-    pub fn install(config_path: &Path) -> Result<()> {
+    fn exec_line(exe: &str, config: &str, spec: &AutostartSpec, desktop: bool) -> String {
+        let q = if desktop { quote_desktop } else { quote_systemd };
+        if spec.is_server {
+            format!("{} --config {} run", q(exe), q(config))
+        } else {
+            format!("{} daemon --config {}", q(exe), q(config))
+        }
+    }
+
+    pub fn install(config_path: &Path, spec: &AutostartSpec, activate_now: bool) -> Result<()> {
         let exe = exe_path()?;
         let config = config_absolute(config_path)?;
         let unit_dir = dirs::config_dir()
             .context("无法定位用户配置目录")?
             .join("systemd/user");
         ensure_private_dir(&unit_dir)?;
-        let unit_path = unit_dir.join(SERVICE_NAME);
+        let unit_path = unit_dir.join(spec.service_name);
+        let exec = exec_line(&exe.to_string_lossy(), &config.to_string_lossy(), spec, false);
         let unit = format!(
             "[Unit]\n\
-             Description=DataSentinel sensitive data scanner\n\
+             Description={desc}\n\
              After=graphical-session.target\n\
              \n\
              [Service]\n\
              Type=simple\n\
-             ExecStart={} daemon --config {}\n\
+             ExecStart={exec}\n\
              Restart=on-failure\n\
              RestartSec=10\n\
              StandardOutput=journal\n\
@@ -91,8 +155,7 @@ mod imp {
              \n\
              [Install]\n\
              WantedBy=default.target\n",
-            quote_systemd(&exe.to_string_lossy()),
-            quote_systemd(&config.to_string_lossy())
+            desc = spec.systemd_desc,
         );
         fs::write(&unit_path, &unit)
             .with_context(|| format!("无法写入 systemd 服务 {}", unit_path.display()))?;
@@ -100,14 +163,17 @@ mod imp {
         let reload = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .status();
-        let enable = Command::new("systemctl")
-            .args(["--user", "enable", "--now", SERVICE_NAME])
-            .status();
+        let enable_args: &[&str] = if activate_now {
+            &["--user", "enable", "--now", spec.service_name]
+        } else {
+            &["--user", "enable", spec.service_name]
+        };
+        let enable = Command::new("systemctl").args(enable_args).status();
         if matches!(reload, Ok(status) if status.success())
             && matches!(enable, Ok(status) if status.success())
         {
             println!("已安装 systemd 用户服务: {}", unit_path.display());
-            println!("开机登录后将自动启动 DataSentinel。");
+            println!("开机登录后将自动启动 {}。", spec.desktop_title);
             return Ok(());
         }
 
@@ -116,18 +182,19 @@ mod imp {
             .context("无法定位用户配置目录")?
             .join("autostart");
         ensure_private_dir(&autostart_dir)?;
-        let desktop_path = autostart_dir.join("data-sentinel.desktop");
+        let desktop_path = autostart_dir.join(spec.desktop_name);
+        let desktop_exec = exec_line(&exe.to_string_lossy(), &config.to_string_lossy(), spec, true);
         let desktop = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
-             Name=DataSentinel\n\
-             Comment=本地敏感数据扫描与落盘监控\n\
-             Exec={} daemon --config {}\n\
+             Name={title}\n\
+             Comment={comment}\n\
+             Exec={desktop_exec}\n\
              Terminal=false\n\
              X-GNOME-Autostart-enabled=true\n\
              NoDisplay=false\n",
-            quote_desktop(&exe.to_string_lossy()),
-            quote_desktop(&config.to_string_lossy())
+            title = spec.desktop_title,
+            comment = spec.desktop_comment,
         );
         fs::write(&desktop_path, desktop)
             .with_context(|| format!("无法写入 XDG 自启文件 {}", desktop_path.display()))?;
@@ -138,14 +205,14 @@ mod imp {
         Ok(())
     }
 
-    pub fn uninstall() -> Result<()> {
+    pub fn uninstall(spec: &AutostartSpec) -> Result<()> {
         let unit_path = dirs::config_dir()
             .context("无法定位用户配置目录")?
             .join("systemd/user")
-            .join(SERVICE_NAME);
+            .join(spec.service_name);
         if unit_path.exists() {
             let _ = Command::new("systemctl")
-                .args(["--user", "disable", "--now", SERVICE_NAME])
+                .args(["--user", "disable", "--now", spec.service_name])
                 .status();
             let _ = fs::remove_file(&unit_path);
             let _ = Command::new("systemctl")
@@ -155,7 +222,8 @@ mod imp {
         }
         let desktop_path = dirs::config_dir()
             .context("无法定位用户配置目录")?
-            .join("autostart/data-sentinel.desktop");
+            .join("autostart")
+            .join(spec.desktop_name);
         if desktop_path.exists() {
             let _ = fs::remove_file(&desktop_path);
             println!("已移除 XDG 自启文件。");
@@ -163,14 +231,15 @@ mod imp {
         Ok(())
     }
 
-    pub fn status() -> Result<String> {
+    pub fn status(spec: &AutostartSpec) -> Result<String> {
         let unit_path = dirs::config_dir()
             .context("无法定位用户配置目录")?
             .join("systemd/user")
-            .join(SERVICE_NAME);
+            .join(spec.service_name);
         let desktop_path = dirs::config_dir()
             .context("无法定位用户配置目录")?
-            .join("autostart/data-sentinel.desktop");
+            .join("autostart")
+            .join(spec.desktop_name);
         let mut lines = Vec::new();
         lines.push(format!(
             "systemd 用户服务: {} ({})",
@@ -182,7 +251,7 @@ mod imp {
             unit_path.display()
         ));
         let enabled = Command::new("systemctl")
-            .args(["--user", "is-enabled", SERVICE_NAME])
+            .args(["--user", "is-enabled", spec.service_name])
             .output();
         if let Ok(output) = enabled {
             lines.push(format!(
@@ -232,18 +301,32 @@ mod imp {
 
     use anyhow::{bail, Context, Result};
 
-    use super::{config_absolute, exe_path, LAUNCH_LABEL};
+    use super::{config_absolute, exe_path, AutostartSpec};
     use crate::config::ensure_private_dir;
 
-    pub fn install(config_path: &Path) -> Result<()> {
+    pub fn install(config_path: &Path, spec: &AutostartSpec, activate_now: bool) -> Result<()> {
         let exe = exe_path()?;
         let config = config_absolute(config_path)?;
         let home = dirs::home_dir().context("无法定位用户主目录")?;
         let launch_dir = home.join("Library/LaunchAgents");
-        let log_dir = home.join("Library/Logs/DataSentinel");
+        let log_dir = home.join("Library/Logs").join(spec.log_subdir);
         ensure_private_dir(&launch_dir)?;
         ensure_private_dir(&log_dir)?;
-        let plist_path = launch_dir.join(format!("{LAUNCH_LABEL}.plist"));
+        let plist_path = launch_dir.join(format!("{}.plist", spec.launch_label));
+
+        let args_xml = if spec.is_server {
+            format!(
+                "    <string>{}</string>\n    <string>--config</string>\n    <string>{}</string>\n    <string>run</string>",
+                xml_escape(&exe.to_string_lossy()),
+                xml_escape(&config.to_string_lossy())
+            )
+        } else {
+            format!(
+                "    <string>{}</string>\n    <string>daemon</string>\n    <string>--config</string>\n    <string>{}</string>",
+                xml_escape(&exe.to_string_lossy()),
+                xml_escape(&config.to_string_lossy())
+            )
+        };
 
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -254,10 +337,7 @@ mod imp {
   <string>{label}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{exe}</string>
-    <string>daemon</string>
-    <string>--config</string>
-    <string>{config}</string>
+{args_xml}
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -272,20 +352,23 @@ mod imp {
 </dict>
 </plist>
 "#,
-            label = LAUNCH_LABEL,
-            exe = xml_escape(&exe.to_string_lossy()),
-            config = xml_escape(&config.to_string_lossy()),
+            label = spec.launch_label,
             stdout = xml_escape(&log_dir.join("stdout.log").to_string_lossy()),
             stderr = xml_escape(&log_dir.join("stderr.log").to_string_lossy()),
         );
         fs::write(&plist_path, plist)
             .with_context(|| format!("无法写入 LaunchAgent {}", plist_path.display()))?;
 
+        if !activate_now {
+            println!("已安装 LaunchAgent: {}", plist_path.display());
+            return Ok(());
+        }
+
         let uid = current_uid()?;
         // Idempotent reinstall: unload an old instance first if present.
         let _ = Command::new("launchctl")
             .arg("bootout")
-            .arg(format!("gui/{uid}/{LAUNCH_LABEL}"))
+            .arg(format!("gui/{uid}/{}", spec.launch_label))
             .status();
         let bootstrap = Command::new("launchctl")
             .arg("bootstrap")
@@ -311,11 +394,11 @@ mod imp {
         }
     }
 
-    pub fn uninstall() -> Result<()> {
+    pub fn uninstall(spec: &AutostartSpec) -> Result<()> {
         let home = dirs::home_dir().context("无法定位用户主目录")?;
         let plist_path = home
             .join("Library/LaunchAgents")
-            .join(format!("{LAUNCH_LABEL}.plist"));
+            .join(format!("{}.plist", spec.launch_label));
         if !plist_path.exists() {
             println!("未找到 LaunchAgent，无需卸载。");
             return Ok(());
@@ -323,7 +406,7 @@ mod imp {
         let uid = current_uid()?;
         let _ = Command::new("launchctl")
             .arg("bootout")
-            .arg(format!("gui/{uid}/{LAUNCH_LABEL}"))
+            .arg(format!("gui/{uid}/{}", spec.launch_label))
             .status();
         let _ = Command::new("launchctl")
             .arg("unload")
@@ -335,15 +418,15 @@ mod imp {
         Ok(())
     }
 
-    pub fn status() -> Result<String> {
+    pub fn status(spec: &AutostartSpec) -> Result<String> {
         let home = dirs::home_dir().context("无法定位用户主目录")?;
         let plist_path = home
             .join("Library/LaunchAgents")
-            .join(format!("{LAUNCH_LABEL}.plist"));
+            .join(format!("{}.plist", spec.launch_label));
         let uid = current_uid()?;
         let output = Command::new("launchctl")
             .arg("print")
-            .arg(format!("gui/{uid}/{LAUNCH_LABEL}"))
+            .arg(format!("gui/{uid}/{}", spec.launch_label))
             .output();
         let state = match output {
             Ok(output) if output.status.success() => "已加载",
@@ -388,43 +471,46 @@ mod imp {
 
     use anyhow::{bail, Context, Result};
 
-    use super::{config_absolute, exe_path, WINDOWS_TASK};
+    use super::{config_absolute, exe_path, AutostartSpec};
 
-    fn vbs_launcher_path() -> PathBuf {
+    fn vbs_launcher_path(spec: &AutostartSpec) -> PathBuf {
         dirs::data_local_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("DataSentinel")
-            .join("launch-daemon.vbs")
+            .join(spec.vbs_name)
     }
 
-    fn write_vbs_launcher(exe: &Path, config: &Path) -> Result<PathBuf> {
-        let vbs_path = vbs_launcher_path();
+    fn write_vbs_launcher(exe: &Path, config: &Path, spec: &AutostartSpec) -> Result<PathBuf> {
+        let vbs_path = vbs_launcher_path(spec);
         if let Some(parent) = vbs_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("无法创建自启脚本目录 {}", parent.display()))?;
         }
         let exe_str = exe.display().to_string().replace('"', "\"\"");
         let cfg_str = config.display().to_string().replace('"', "\"\"");
-        let script = format!(
-            "CreateObject(\"WScript.Shell\").Run \"\"\"{exe_str}\"\" daemon --config \"\"{cfg_str}\"\"\", 0, False\r\n"
-        );
+        let cmd = if spec.is_server {
+            format!("\"\"\"{exe_str}\"\" --config \"\"{cfg_str}\"\" run\"")
+        } else {
+            format!("\"\"\"{exe_str}\"\" daemon --config \"\"{cfg_str}\"\"\"")
+        };
+        let script = format!("CreateObject(\"WScript.Shell\").Run {cmd}, 0, False\r\n");
         std::fs::write(&vbs_path, script)
             .with_context(|| format!("无法写入静默自启脚本 {}", vbs_path.display()))?;
         Ok(vbs_path)
     }
 
-    pub fn install(config_path: &Path) -> Result<()> {
+    pub fn install(config_path: &Path, spec: &AutostartSpec, _activate_now: bool) -> Result<()> {
         let exe = exe_path()?;
         let config = config_absolute(config_path)?;
         // 通过 wscript.exe 拉起 VBS 静默启动守护进程，避免弹出黑色控制台窗口并规避 /TR 261 字符限制。
-        let vbs_path = write_vbs_launcher(&exe, &config)?;
+        let vbs_path = write_vbs_launcher(&exe, &config, spec)?;
         let command = format!("wscript.exe \"{}\"", vbs_path.display());
 
         let status = Command::new("schtasks")
             .args([
                 "/Create",
                 "/TN",
-                WINDOWS_TASK,
+                spec.windows_task,
                 "/SC",
                 "ONLOGON",
                 "/DELAY",
@@ -437,13 +523,13 @@ mod imp {
             .arg("/F")
             .status();
         if matches!(status, Ok(status) if status.success()) {
-            println!("已创建登录静默启动任务计划: {WINDOWS_TASK}");
+            println!("已创建登录静默启动任务计划: {}", spec.windows_task);
             return Ok(());
         }
 
         let run_key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
         let status = Command::new("reg")
-            .args(["add", run_key, "/v", WINDOWS_TASK, "/t", "REG_SZ", "/d"])
+            .args(["add", run_key, "/v", spec.windows_task, "/t", "REG_SZ", "/d"])
             .arg(command.as_str())
             .arg("/f")
             .status();
@@ -454,22 +540,22 @@ mod imp {
         bail!("无法安装 Windows 自启项（任务计划与注册表均失败）");
     }
 
-    pub fn uninstall() -> Result<()> {
+    pub fn uninstall(spec: &AutostartSpec) -> Result<()> {
         let _ = Command::new("schtasks")
-            .args(["/Delete", "/TN", WINDOWS_TASK, "/F"])
+            .args(["/Delete", "/TN", spec.windows_task, "/F"])
             .status();
         let run_key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
         let _ = Command::new("reg")
-            .args(["delete", run_key, "/v", WINDOWS_TASK, "/f"])
+            .args(["delete", run_key, "/v", spec.windows_task, "/f"])
             .status();
-        let _ = std::fs::remove_file(vbs_launcher_path());
+        let _ = std::fs::remove_file(vbs_launcher_path(spec));
         println!("已移除 Windows 自启项。");
         Ok(())
     }
 
-    pub fn status() -> Result<String> {
+    pub fn status(spec: &AutostartSpec) -> Result<String> {
         let task = Command::new("schtasks")
-            .args(["/Query", "/TN", WINDOWS_TASK])
+            .args(["/Query", "/TN", spec.windows_task])
             .output();
         let task_state = match task {
             Ok(output) if output.status.success() => "已安装",
@@ -477,7 +563,7 @@ mod imp {
         };
         let run_key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
         let registry = Command::new("reg")
-            .args(["query", run_key, "/v", WINDOWS_TASK])
+            .args(["query", run_key, "/v", spec.windows_task])
             .output();
         let registry_state = match registry {
             Ok(output) if output.status.success() => "已安装",

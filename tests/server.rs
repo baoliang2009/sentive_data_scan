@@ -211,6 +211,7 @@ fn malformed_percent_url_does_not_kill_connection_handler() -> anyhow::Result<()
         started_at: Instant::now(),
         stopped: Arc::new(AtomicBool::new(false)),
         config_path: dir.path().join("server.toml"),
+        retention_days: std::sync::atomic::AtomicU64::new(config.retention.event_days),
     });
 
     // 起一个真实监听端口，用原始字节把畸形请求打进去。
@@ -292,6 +293,7 @@ fn login_issues_session_cookie_that_authorizes_next_request() -> anyhow::Result<
         started_at: Instant::now(),
         stopped: Arc::new(AtomicBool::new(false)),
         config_path: dir.path().join("server.toml"),
+        retention_days: std::sync::atomic::AtomicU64::new(config.retention.event_days),
     });
     let _ = api::JSON;
 
@@ -394,6 +396,7 @@ fn delete_events_supports_single_and_batch_deletion() -> anyhow::Result<()> {
         started_at: Instant::now(),
         stopped: Arc::new(AtomicBool::new(false)),
         config_path: dir.path().join("server.toml"),
+        retention_days: std::sync::atomic::AtomicU64::new(config.retention.event_days),
     });
 
     // 写入 3 个文件（其中 file1 有 2 条命中，file2/file3 各 1 条命中）
@@ -561,6 +564,7 @@ fn agent_auto_enrollment_and_hostname_reclaim() -> anyhow::Result<()> {
         started_at: Instant::now(),
         stopped: Arc::new(AtomicBool::new(false)),
         config_path: dir.path().join("server.toml"),
+        retention_days: std::sync::atomic::AtomicU64::new(config.retention.event_days),
     });
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -670,6 +674,157 @@ fn agent_auto_enrollment_and_hostname_reclaim() -> anyhow::Result<()> {
     let res4 = ensure_enrolled(&client_cfg, &client_store_3, &mut id3)?;
     assert_eq!(res4, Some(EnrollState::Pending));
     assert!(enrolled_token(&client_store_3).is_none());
+
+    server.join().ok();
+    Ok(())
+}
+
+#[test]
+fn server_run_rejects_second_instance_via_lock() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("server.sqlite");
+    let cfg_path = dir.path().join("server.toml");
+    let cfg_text = format!(
+        "[server]\nbind = \"127.0.0.1:18443\"\n\n[ingest]\nenabled = false\n\n[storage]\ndatabase = \"{}\"\n",
+        db_path.display().to_string().replace('\\', "\\\\")
+    );
+    std::fs::write(&cfg_path, cfg_text)?;
+
+    let guard = match data_sentinel::instance::acquire_named(dir.path(), "sentinel-server")? {
+        data_sentinel::instance::Acquire::Acquired(g) => g,
+        data_sentinel::instance::Acquire::Busy(_) => anyhow::bail!("初始锁不应被占用"),
+    };
+
+    let err = data_sentinel::server::run(Some(cfg_path))
+        .expect_err("已有 sentinel-server 锁时，第二次启动必须被拒绝");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("已有 sentinel-server 实例在运行"),
+        "错误提示应明确指出单实例锁定：{msg}"
+    );
+    drop(guard);
+    Ok(())
+}
+
+#[test]
+fn retention_config_and_oldest_day_purge() -> anyhow::Result<()> {
+    use data_sentinel::server::{config::ServerConfig, http, store::ServerStore};
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::time::Instant;
+
+    let default_cfg = ServerConfig::default();
+    assert_eq!(default_cfg.retention.event_days, 180);
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("server.sqlite");
+    let cfg_path = dir.path().join("server.toml");
+    std::fs::write(&cfg_path, DEFAULT_SERVER_CONFIG)?;
+    let store = Arc::new(ServerStore::open(&db_path)?);
+
+    // 直接向 events 表插入不同天数的历史日志（now = 1_800_000_000）
+    let now: i64 = 1_800_000_000;
+    let day_183 = now - 183 * 86_400;
+    let day_181 = now - 181 * 86_400;
+    let day_10 = now - 10 * 86_400;
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        for (idx, ts) in [
+            (1, day_183),
+            (2, day_183 + 3600),
+            (3, day_181),
+            (4, day_10),
+        ] {
+            conn.execute(
+                "INSERT INTO events(agent_id, hostname, rule_id, rule_name, severity, path, match_hash, received_at)
+                 VALUES('a1', 'h1', 'r1', 'R1', 'high', ?1, ?2, ?3)",
+                rusqlite::params![format!("/tmp/f{idx}.txt"), format!("h{idx}"), ts],
+            )?;
+        }
+    }
+
+    // 首次清理：只删最早一天（183 天前）的 2 条，181 天前与 10 天前保留
+    assert_eq!(store.purge_oldest_expired_event_day_at(180, now)?, 2);
+    assert_eq!(store.event_groups(&Default::default())?.1, 2);
+
+    // 第二次清理：只删次早的 181 天前 1 条，10 天前保留
+    assert_eq!(store.purge_oldest_expired_event_day_at(180, now)?, 1);
+    assert_eq!(store.event_groups(&Default::default())?.1, 1);
+
+    // 第三次清理：无过期日志，返回 0，10 天前仍保留
+    assert_eq!(store.purge_oldest_expired_event_day_at(180, now)?, 0);
+    assert_eq!(store.event_groups(&Default::default())?.1, 1);
+
+    // 验证通过 API 热更新保留天数并写回 server.toml
+    const PASSWORD: &str = "ret-test-pass";
+    let config = Arc::new(default_cfg);
+    let state = Arc::new(data_sentinel::server::AppState {
+        config: Arc::clone(&config),
+        store: Arc::clone(&store),
+        auth: Arc::new(data_sentinel::server::AuthState::new(
+            &config,
+            data_sentinel::server::auth::hash_password(PASSWORD),
+            "token".to_string(),
+        )),
+        ingest_stats: Arc::new(data_sentinel::server::ingest::IngestStats::default()),
+        webhook: None,
+        syslog_forward: data_sentinel::server::syslog_forward::ServerSyslogForwarder::spawn(
+            &config.syslog_forward,
+        ),
+        started_at: Instant::now(),
+        stopped: Arc::new(AtomicBool::new(false)),
+        config_path: cfg_path.clone(),
+        retention_days: AtomicU64::new(config.retention.event_days),
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server_state = Arc::clone(&state);
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let state = Arc::clone(&server_state);
+            std::thread::spawn(move || http::handle_connection(stream, state));
+        }
+    });
+
+    let req = |raw: &str| -> anyhow::Result<String> {
+        let mut s = TcpStream::connect(address)?;
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        s.write_all(raw.as_bytes())?;
+        s.flush()?;
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf)?;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    };
+    let login_body = format!(r#"{{"password":"{PASSWORD}"}}"#);
+    let login = req(&format!(
+        "POST /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
+        login_body.len()
+    ))?;
+    let cookie = login
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once("sentinel_session="))
+        .and_then(|(_, rest)| rest.split(';').next())
+        .expect("cookie")
+        .to_string();
+
+    let upd_body = r#"{"event_days":90}"#;
+    let upd = req(&format!(
+        "POST /api/retention HTTP/1.1\r\nHost: localhost\r\nCookie: sentinel_session={cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{upd_body}",
+        upd_body.len()
+    ))?;
+    assert!(upd.contains("200 OK") && upd.contains("\"retention_days\":90"), "{upd}");
+
+    let cfg_resp = req(&format!(
+        "GET /api/config HTTP/1.1\r\nHost: localhost\r\nCookie: sentinel_session={cookie}\r\nConnection: close\r\n\r\n"
+    ))?;
+    assert!(cfg_resp.contains("\"retention_days\":90"), "{cfg_resp}");
+
+    let reloaded = ServerConfig::load(Some(&cfg_path))?.0;
+    assert_eq!(reloaded.retention.event_days, 90);
 
     server.join().ok();
     Ok(())

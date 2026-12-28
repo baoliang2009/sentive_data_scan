@@ -1360,6 +1360,42 @@ impl ServerStore {
         Ok(conn.execute("DELETE FROM events WHERE received_at < ?1", params![ts])?)
     }
 
+    /// 超过保留天数后，仅自动删除最早一天（24 小时窗口，且不越过保留截止线）的告警日志。
+    pub fn purge_oldest_expired_event_day(&self, retention_days: u64) -> Result<usize> {
+        self.purge_oldest_expired_event_day_at(retention_days, crate::util::now_ts())
+    }
+
+    pub fn purge_oldest_expired_event_day_at(
+        &self,
+        retention_days: u64,
+        now_ts: i64,
+    ) -> Result<usize> {
+        if retention_days == 0 {
+            return Ok(0);
+        }
+        let cutoff = now_ts - (retention_days as i64).saturating_mul(86_400);
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let min_ts: Option<i64> = tx
+            .query_row(
+                "SELECT MIN(received_at) FROM events WHERE received_at < ?1",
+                params![cutoff],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(min_ts) = min_ts else {
+            return Ok(0);
+        };
+        let day_end = min_ts.saturating_add(86_400).min(cutoff);
+        let removed = tx.execute(
+            "DELETE FROM events WHERE received_at >= ?1 AND received_at < ?2",
+            params![min_ts, day_end],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
     /// 按保留期清理所有会持续增长的表。
     ///
     /// 原来只删 `events`，但 `audit_log`、`rule_sets` 与长期离线的 `agents`

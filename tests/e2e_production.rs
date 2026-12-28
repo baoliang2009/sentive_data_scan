@@ -77,6 +77,7 @@ impl TestServer {
             started_at: Instant::now(),
             stopped: Arc::clone(&stopped),
             config_path: dir.join("server.toml"),
+            retention_days: std::sync::atomic::AtomicU64::new(config.retention.event_days),
         });
 
         let accept_state = Arc::clone(&state);

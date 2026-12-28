@@ -61,6 +61,21 @@ enum Command {
     AgentToken,
     /// 服务端自检：数据库可读写、规则可编译
     Doctor,
+    /// 管理服务端开机自启动任务
+    Autostart {
+        #[command(subcommand)]
+        action: AutostartAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AutostartAction {
+    /// 安装并启用服务端开机自启
+    Install,
+    /// 卸载服务端开机自启（同时禁止启动时自动重装）
+    Uninstall,
+    /// 查看服务端开机自启状态
+    Status,
 }
 
 fn main() {
@@ -125,7 +140,32 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Doctor => doctor(cli.config),
+        Command::Autostart { action } => handle_autostart(cli.config, action),
     }
+}
+
+fn handle_autostart(config_path: Option<PathBuf>, action: AutostartAction) -> anyhow::Result<()> {
+    let (config, resolved_path) = ServerConfig::load(config_path.as_deref())?;
+    let flag = server::autostart_disabled_flag(&server::lock_dir_for(&config));
+    match action {
+        AutostartAction::Install => {
+            if flag.exists() {
+                let _ = std::fs::remove_file(&flag);
+            }
+            data_sentinel::autostart::install_server(&resolved_path, true)?;
+        }
+        AutostartAction::Uninstall => {
+            if let Some(parent) = flag.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&flag, b"1");
+            data_sentinel::autostart::uninstall_server()?;
+        }
+        AutostartAction::Status => {
+            println!("{}", data_sentinel::autostart::status_server()?);
+        }
+    }
+    Ok(())
 }
 
 fn reset_password(

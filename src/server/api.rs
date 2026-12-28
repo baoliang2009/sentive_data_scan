@@ -678,7 +678,7 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
                 "bind": state.config.ingest.bind,
                 "allow_cidrs": state.config.ingest.allow_cidrs,
             },
-            "retention_days": state.config.retention.event_days,
+            "retention_days": state.retention_days.load(std::sync::atomic::Ordering::Relaxed),
             "tls": !state.config.tls.cert.as_os_str().is_empty(),
             "discover": {
                 "enabled": state.config.discover.enabled,
@@ -699,6 +699,35 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
             "console_bind": state.config.server.bind,
             "version": env!("CARGO_PKG_VERSION"),
         })),
+
+        ("POST", "/api/retention") => {
+            let body = match request.json() {
+                Ok(body) => body,
+                Err(error) => return error_response(400, error),
+            };
+            let Some(days) = body.get("event_days").and_then(Value::as_u64) else {
+                return error_response(400, "缺少 event_days（非负整数）");
+            };
+            if days > 3650 {
+                return error_response(400, "保留天数不能超过 3650 天");
+            }
+            state
+                .retention_days
+                .store(days, std::sync::atomic::Ordering::Relaxed);
+            if state.config_path.exists() {
+                if let Ok(raw) = std::fs::read_to_string(&state.config_path) {
+                    let updated =
+                        crate::tomlpatch::set_key(&raw, "retention", "event_days", &days.to_string());
+                    if let Err(error) = std::fs::write(&state.config_path, updated) {
+                        tracing::warn!(error = %error, "写回 retention.event_days 到 server.toml 失败");
+                    }
+                }
+            }
+            let _ = state
+                .store
+                .record_audit(actor, "update_retention", &format!("event_days={days}"));
+            ok(json!({ "ok": true, "retention_days": days }))
+        }
 
         ("POST", "/api/syslog-forward") => {
             let body = match request.json() {
@@ -801,7 +830,11 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
             let days = body
                 .get("days")
                 .and_then(Value::as_i64)
-                .unwrap_or(state.config.retention.event_days as i64);
+                .unwrap_or_else(|| {
+                    state
+                        .retention_days
+                        .load(std::sync::atomic::Ordering::Relaxed) as i64
+                });
             if days <= 0 {
                 return error_response(400, "days 必须大于 0");
             }
