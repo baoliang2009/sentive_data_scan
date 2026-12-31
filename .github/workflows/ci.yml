@@ -70,3 +70,39 @@ jobs:
           name: sentinel-linux-x86_64
           path: dist/*
           if-no-files-found: error
+
+  build-linux-aarch64:
+    name: Build / linux-aarch64
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux ARM64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Release build (aarch64)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu
+      - name: Package artifacts
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/aarch64-unknown-linux-gnu/release/sentinel dist/sentinel-linux-aarch64
+          cp target/aarch64-unknown-linux-gnu/release/sentinel-server dist/sentinel-server-linux-aarch64
+          cp config/default.toml dist/default.toml
+          cp config/default-server.toml dist/default-server.toml
+          ls -lh dist
+      - name: Upload Linux ARM64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-linux-aarch64
+          path: dist/*
+          if-no-files-found: error

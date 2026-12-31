@@ -369,9 +369,9 @@ pub fn effective_threads(configured: usize) -> usize {
         return configured.clamp(1, 64);
     }
     std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(4)
-        .clamp(1, 8)
+        .map(|value| value.get() / 2)
+        .unwrap_or(1)
+        .clamp(1, 2)
 }
 
 pub fn format_duration(duration: std::time::Duration) -> String {

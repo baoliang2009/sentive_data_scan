@@ -359,13 +359,39 @@ fn ensure_credentials(
     Ok((password_hash, agent_token, token_generated))
 }
 
+/// 使用进程内写锁 + 临时文件 `sync_all` + `rename` 原子更新 `server.toml`，避免并发写覆盖或断电截断。
+pub fn update_server_toml(path: &Path, mutator: impl FnOnce(&str) -> String) -> Result<()> {
+    use std::io::Write;
+    static CONFIG_WRITE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    let _guard = CONFIG_WRITE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let updated = mutator(&raw);
+    let tmp_path = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)
+        .with_context(|| format!("创建临时配置文件失败 {}", tmp_path.display()))?;
+    file.write_all(updated.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    let _ = crate::config::secure_file(&tmp_path);
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("原子替换配置文件失败 {}", path.display()))?;
+    Ok(())
+}
+
 /// 只改写凭据行，保留用户写在配置里的注释。
 fn write_back_token(path: &std::path::Path, token: &str) -> Result<()> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let updated = crate::webui::tomlpatch_set_key(&text, "auth", "agent_token", token);
-    std::fs::write(path, updated).with_context(|| format!("无法回写凭据到 {}", path.display()))?;
-    let _ = crate::config::secure_file(path);
-    Ok(())
+    update_server_toml(path, |text| {
+        crate::webui::tomlpatch_set_key(text, "auth", "agent_token", token)
+    })
+    .with_context(|| format!("无法回写凭据到 {}", path.display()))
 }
 
 fn run_retention_cycle(store: &ServerStore, retention_days: u64) {
@@ -382,6 +408,19 @@ fn run_retention_cycle(store: &ServerStore, retention_days: u64) {
         }
         Ok(_) => {}
         Err(error) => tracing::warn!(error = %error, "按保留期删除最早一天日志失败"),
+    }
+    let cutoff = crate::util::now_ts() - (retention_days as i64).saturating_mul(86_400);
+    match store.purge_expired_auxiliary_data(cutoff, RETAIN_RULE_REVISIONS) {
+        Ok(report) if report.total() > 0 => {
+            tracing::info!(
+                audit = report.audit,
+                rule_sets = report.rule_sets,
+                agents = report.agents,
+                "已按保留期回收辅助表并执行 WAL checkpoint"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "按保留期回收辅助表失败"),
     }
 }
 

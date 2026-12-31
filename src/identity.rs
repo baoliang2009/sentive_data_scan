@@ -26,13 +26,20 @@ pub struct Identity {
 
 impl Identity {
     /// 读取（必要时生成）本机身份。
+    ///
+    /// 进程内缓存主机名、MAC 与用户名，避免 `process_remote_commands` 高频轮询时
+    /// 反复派生 `getmac` / `ifconfig` / `whoami` 等系统子进程。
     pub fn load_or_create(store: &Store, config: &Config) -> Result<Self> {
+        static CACHED_HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static CACHED_MAC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static CACHED_USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
         let hostname = if config.syslog.hostname.trim().is_empty() {
-            crate::mdns::local_hostname()
+            CACHED_HOST.get_or_init(crate::mdns::local_hostname).clone()
         } else {
             config.syslog.hostname.trim().to_string()
         };
-        let mac_addr = read_primary_mac();
+        let mac_addr = CACHED_MAC.get_or_init(read_primary_mac).clone();
         let agent_id = match store.get_meta(AGENT_ID_KEY)? {
             Some(existing) if !existing.trim().is_empty() => existing.trim().to_string(),
             _ => {
@@ -44,7 +51,7 @@ impl Identity {
         Ok(Self {
             agent_id,
             hostname,
-            username: current_username(),
+            username: CACHED_USER.get_or_init(current_username).clone(),
             platform: platform_name(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             mac_addr,
@@ -190,7 +197,11 @@ fn read_machine_id() -> Option<String> {
 pub fn normalize_mac(raw: &str) -> Option<String> {
     let cleaned = raw.trim().replace('-', ":");
     let parts: Vec<&str> = cleaned.split(':').collect();
-    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit())) {
+    if parts.len() != 6
+        || parts
+            .iter()
+            .any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
         return None;
     }
     let normalized = parts.join(":").to_ascii_lowercase();
@@ -231,7 +242,11 @@ fn read_primary_mac() -> String {
             fallback.push(mac);
         }
     }
-    let chosen = if physical.is_empty() { fallback } else { physical };
+    let chosen = if physical.is_empty() {
+        fallback
+    } else {
+        physical
+    };
     finalize_mac_list(chosen)
 }
 
@@ -274,7 +289,12 @@ fn read_primary_mac() -> String {
     let text = String::from_utf8_lossy(&output.stdout);
     let mut macs = Vec::new();
     for line in text.lines() {
-        let first = line.split(',').next().unwrap_or("").trim().trim_matches('"');
+        let first = line
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
         if let Some(mac) = normalize_mac(first) {
             macs.push(mac);
         }

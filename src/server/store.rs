@@ -961,8 +961,7 @@ impl ServerStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut deleted = 0usize;
         if !groups.is_empty() {
-            let mut stmt =
-                tx.prepare("DELETE FROM events WHERE agent_id = ?1 AND path = ?2")?;
+            let mut stmt = tx.prepare("DELETE FROM events WHERE agent_id = ?1 AND path = ?2")?;
             for item in groups {
                 let agent_id = item.agent_id.trim();
                 if agent_id.is_empty() {
@@ -1396,13 +1395,21 @@ impl ServerStore {
         Ok(removed)
     }
 
-    /// 按保留期清理所有会持续增长的表。
-    ///
-    /// 原来只删 `events`，但 `audit_log`、`rule_sets` 与长期离线的 `agents`
-    /// 会一直累积 —— 服务端跑一年后数据库体积几乎只增不减。这里统一清理：
-    /// - `events` / `audit_log`：按时间保留；
-    /// - `rule_sets`：保留最近 `keep_rule_revisions` 个版本（回滚窗口）；
-    /// - `agents`：超过保留期仍未上报的终端（连同其规则状态）。
+    /// 清理超过保留期的辅助表（审计、规则历史、长期离线终端、过期指令、孤立密钥），
+    /// 并尝试执行一次非阻塞 WAL checkpoint 回收日志空间。
+    pub fn purge_expired_auxiliary_data(
+        &self,
+        cutoff_ts: i64,
+        keep_rule_revisions: usize,
+    ) -> Result<PurgeReport> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let report = purge_auxiliary_in_tx(&tx, cutoff_ts, keep_rule_revisions)?;
+        tx.commit()?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(report)
+    }
+
     pub fn purge_old_data(
         &self,
         cutoff_ts: i64,
@@ -1415,61 +1422,11 @@ impl ServerStore {
             "DELETE FROM events WHERE received_at < ?1",
             params![cutoff_ts],
         )?;
-        let audit = tx.execute("DELETE FROM audit_log WHERE at < ?1", params![cutoff_ts])?;
-
-        // 保留最近 N 个规则版本：找出“最老的保留版本”，删除更旧的。
-        // OFFSET 取 keep-1（第 N 新），否则会少删一个、实际多保留一版。
-        let keep = keep_rule_revisions.max(1) as i64;
-        let boundary: Option<i64> = tx
-            .query_row(
-                "SELECT revision FROM rule_sets ORDER BY revision DESC LIMIT 1 OFFSET ?1",
-                params![keep - 1],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let rule_sets = match boundary {
-            Some(boundary) => tx.execute(
-                "DELETE FROM rule_sets WHERE revision < ?1",
-                params![boundary],
-            )?,
-            None => 0,
-        };
-
-        let agents = tx.execute(
-            "DELETE FROM agents WHERE last_seen < ?1",
-            params![cutoff_ts],
-        )?;
-        if agents > 0 {
-            tx.execute(
-                "DELETE FROM agent_rule_state WHERE agent_id NOT IN (SELECT id FROM agents)",
-                [],
-            )?;
-        }
-        if let Err(error) = tx.execute(
-            "DELETE FROM agent_commands
-              WHERE (status != 'pending' AND updated_at < ?1)
-                 OR (status = 'pending' AND expires_at > 0 AND expires_at < ?2)",
-            params![cutoff_ts, crate::util::now_ts()],
-        ) {
-            tracing::warn!(error = %error, "清理历史远程指令失败");
-        }
-        // 清理已删除终端的孤立托管密钥。不按 updated_at 清理：长期加密
-        // 的文件仍需要原密钥才能解密，不能因保留期到了就丢密钥。
-        if let Err(error) = tx.execute(
-            "DELETE FROM file_keys
-              WHERE agent_id NOT IN (SELECT id FROM agents)",
-            [],
-        ) {
-            tracing::warn!(error = %error, "清理历史文件密钥失败");
-        }
+        let mut report = purge_auxiliary_in_tx(&tx, cutoff_ts, keep_rule_revisions)?;
+        report.events = events;
         tx.commit()?;
-
-        Ok(PurgeReport {
-            events,
-            audit,
-            rule_sets,
-            agents,
-        })
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(report)
     }
 
     /// 管理员发起「删除/加密/解密敏感文件」指令：根据告警记录下发到对应客户端。
@@ -1864,18 +1821,19 @@ impl ServerStore {
     }
 
     pub fn verify_admin(&self, username: &str, password: &str) -> bool {
-        let Ok(conn) = self.conn() else {
-            return false;
-        };
-        let hash: Option<String> = conn
-            .query_row(
+        let hash: Option<String> = {
+            let Ok(conn) = self.read_conn() else {
+                return false;
+            };
+            conn.query_row(
                 "SELECT password_hash FROM admin_users WHERE username = ?1",
                 params![username.trim()],
                 |row| row.get(0),
             )
             .optional()
             .ok()
-            .flatten();
+            .flatten()
+        };
         hash.is_some_and(|h| crate::server::auth::verify_password(password, &h))
     }
 
@@ -2066,6 +2024,62 @@ fn map_event(row: &Row<'_>) -> rusqlite::Result<ServerEvent> {
         file_encrypted: row.get::<_, i64>(18).unwrap_or(0) != 0,
         occurrence_count: row.get::<_, i64>(19).unwrap_or(1).max(1) as u64,
         hits_truncated: false,
+    })
+}
+
+fn purge_auxiliary_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    cutoff_ts: i64,
+    keep_rule_revisions: usize,
+) -> Result<PurgeReport> {
+    let audit = tx.execute("DELETE FROM audit_log WHERE at < ?1", params![cutoff_ts])?;
+
+    let keep = keep_rule_revisions.max(1) as i64;
+    let boundary: Option<i64> = tx
+        .query_row(
+            "SELECT revision FROM rule_sets ORDER BY revision DESC LIMIT 1 OFFSET ?1",
+            params![keep - 1],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let rule_sets = match boundary {
+        Some(boundary) => tx.execute(
+            "DELETE FROM rule_sets WHERE revision < ?1",
+            params![boundary],
+        )?,
+        None => 0,
+    };
+
+    let agents = tx.execute(
+        "DELETE FROM agents WHERE last_seen < ?1",
+        params![cutoff_ts],
+    )?;
+    if agents > 0 {
+        tx.execute(
+            "DELETE FROM agent_rule_state WHERE agent_id NOT IN (SELECT id FROM agents)",
+            [],
+        )?;
+    }
+    if let Err(error) = tx.execute(
+        "DELETE FROM agent_commands
+          WHERE (status != 'pending' AND updated_at < ?1)
+             OR (status = 'pending' AND expires_at > 0 AND expires_at < ?2)",
+        params![cutoff_ts, crate::util::now_ts()],
+    ) {
+        tracing::warn!(error = %error, "清理历史远程指令失败");
+    }
+    if let Err(error) = tx.execute(
+        "DELETE FROM file_keys
+          WHERE agent_id NOT IN (SELECT id FROM agents)",
+        [],
+    ) {
+        tracing::warn!(error = %error, "清理历史文件密钥失败");
+    }
+    Ok(PurgeReport {
+        events: 0,
+        audit,
+        rule_sets,
+        agents,
     })
 }
 

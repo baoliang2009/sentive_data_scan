@@ -149,13 +149,13 @@ pub fn handle_agent(request: &Request, state: &AppState) -> (u16, &'static str, 
                 mac_addr,
                 &request.remote,
             ) {
-                Ok(crate::server::store::EnrollOutcome::Approved { agent_id: canonical }) => {
-                    ok(json!({
-                        "status": "approved",
-                        "agent_id": canonical,
-                        "agent_token": state.auth.agent_token,
-                    }))
-                }
+                Ok(crate::server::store::EnrollOutcome::Approved {
+                    agent_id: canonical,
+                }) => ok(json!({
+                    "status": "approved",
+                    "agent_id": canonical,
+                    "agent_token": state.auth.agent_token,
+                })),
                 Ok(crate::server::store::EnrollOutcome::Pending) => {
                     ok(json!({ "status": "pending" }))
                 }
@@ -496,11 +496,7 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
                     let _ = state.store.record_audit(
                         actor,
                         "delete_events",
-                        &format!(
-                            "deleted={deleted} groups={} ids={}",
-                            items.len(),
-                            ids.len()
-                        ),
+                        &format!("deleted={deleted} groups={} ids={}", items.len(), ids.len()),
                     );
                     ok(json!({ "ok": true, "deleted": deleted }))
                 }
@@ -715,17 +711,16 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
                 .retention_days
                 .store(days, std::sync::atomic::Ordering::Relaxed);
             if state.config_path.exists() {
-                if let Ok(raw) = std::fs::read_to_string(&state.config_path) {
-                    let updated =
-                        crate::tomlpatch::set_key(&raw, "retention", "event_days", &days.to_string());
-                    if let Err(error) = std::fs::write(&state.config_path, updated) {
-                        tracing::warn!(error = %error, "写回 retention.event_days 到 server.toml 失败");
-                    }
+                if let Err(error) = super::update_server_toml(&state.config_path, |raw| {
+                    crate::tomlpatch::set_key(raw, "retention", "event_days", &days.to_string())
+                }) {
+                    tracing::warn!(error = %error, "写回 retention.event_days 到 server.toml 失败");
                 }
             }
-            let _ = state
-                .store
-                .record_audit(actor, "update_retention", &format!("event_days={days}"));
+            let _ =
+                state
+                    .store
+                    .record_audit(actor, "update_retention", &format!("event_days={days}"));
             ok(json!({ "ok": true, "retention_days": days }))
         }
 
@@ -757,9 +752,9 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
                 return error_response(400, format!("{error:#}"));
             }
             if state.config_path.exists() {
-                if let Ok(raw) = std::fs::read_to_string(&state.config_path) {
+                if let Err(error) = super::update_server_toml(&state.config_path, |raw| {
                     let mut updated = crate::tomlpatch::set_key(
-                        &raw,
+                        raw,
                         "syslog_forward",
                         "enabled",
                         if next.enabled { "true" } else { "false" },
@@ -782,7 +777,7 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
                         "min_severity",
                         &crate::tomlpatch::toml_quote(next.min_severity.as_str()),
                     );
-                    updated = crate::tomlpatch::set_key(
+                    crate::tomlpatch::set_key(
                         &updated,
                         "syslog_forward",
                         "include_snippet",
@@ -791,8 +786,9 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
                         } else {
                             "false"
                         },
-                    );
-                    let _ = std::fs::write(&state.config_path, updated);
+                    )
+                }) {
+                    tracing::warn!(error = %error, "写回 syslog_forward 到 server.toml 失败");
                 }
             }
             let _ = state.store.record_audit(
@@ -827,14 +823,11 @@ pub fn handle(request: &Request, state: &AppState, actor: &str) -> (u16, &'stati
 
         ("POST", "/api/purge") => {
             let body = request.json().unwrap_or(Value::Null);
-            let days = body
-                .get("days")
-                .and_then(Value::as_i64)
-                .unwrap_or_else(|| {
-                    state
-                        .retention_days
-                        .load(std::sync::atomic::Ordering::Relaxed) as i64
-                });
+            let days = body.get("days").and_then(Value::as_i64).unwrap_or_else(|| {
+                state
+                    .retention_days
+                    .load(std::sync::atomic::Ordering::Relaxed) as i64
+            });
             if days <= 0 {
                 return error_response(400, "days 必须大于 0");
             }
@@ -1051,9 +1044,11 @@ fn update_agents_auth_status(
             } else {
                 "reject_agents"
             };
-            let _ = state
-                .store
-                .record_audit(actor, action, &format!("updated={updated} ids={}", ids.len()));
+            let _ = state.store.record_audit(
+                actor,
+                action,
+                &format!("updated={updated} ids={}", ids.len()),
+            );
             ok(json!({ "ok": true, "updated": updated }))
         }
         Err(error) => error_response(400, format!("{error:#}")),

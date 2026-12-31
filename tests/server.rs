@@ -508,7 +508,10 @@ fn delete_events_supports_single_and_batch_deletion() -> anyhow::Result<()> {
         Some(&cookie),
     )?;
     assert!(single.contains("200 OK"), "单选删除应成功：{single}");
-    assert!(single.contains("\"deleted\":2"), "file1 有 2 条记录：{single}");
+    assert!(
+        single.contains("\"deleted\":2"),
+        "file1 有 2 条记录：{single}"
+    );
 
     // 5. 批量删除 file2 和 file3（应删除 2 条底层命中）
     let batch = post_json(
@@ -517,7 +520,10 @@ fn delete_events_supports_single_and_batch_deletion() -> anyhow::Result<()> {
         Some(&cookie),
     )?;
     assert!(batch.contains("200 OK"), "批量删除应成功：{batch}");
-    assert!(batch.contains("\"deleted\":2"), "file2+file3 有 2 条记录：{batch}");
+    assert!(
+        batch.contains("\"deleted\":2"),
+        "file2+file3 有 2 条记录：{batch}"
+    );
 
     // 确认列表已清空，且未下发任何终端文件删除命令
     let (groups, total, hits) = store.event_groups(&Default::default())?;
@@ -537,7 +543,9 @@ fn agent_auto_enrollment_and_hostname_reclaim() -> anyhow::Result<()> {
     use data_sentinel::identity::Identity;
     use data_sentinel::server::{config::ServerConfig, http, store::ServerStore};
     use data_sentinel::store::Store;
-    use data_sentinel::sync::{effective_config, enrolled_token, ensure_enrolled, fetch_policy, EnrollState};
+    use data_sentinel::sync::{
+        effective_config, enrolled_token, ensure_enrolled, fetch_policy, EnrollState,
+    };
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
@@ -728,12 +736,7 @@ fn retention_config_and_oldest_day_purge() -> anyhow::Result<()> {
     let day_10 = now - 10 * 86_400;
     {
         let conn = rusqlite::Connection::open(&db_path)?;
-        for (idx, ts) in [
-            (1, day_183),
-            (2, day_183 + 3600),
-            (3, day_181),
-            (4, day_10),
-        ] {
+        for (idx, ts) in [(1, day_183), (2, day_183 + 3600), (3, day_181), (4, day_10)] {
             conn.execute(
                 "INSERT INTO events(agent_id, hostname, rule_id, rule_name, severity, path, match_hash, received_at)
                  VALUES('a1', 'h1', 'r1', 'R1', 'high', ?1, ?2, ?3)",
@@ -816,7 +819,10 @@ fn retention_config_and_oldest_day_purge() -> anyhow::Result<()> {
         "POST /api/retention HTTP/1.1\r\nHost: localhost\r\nCookie: sentinel_session={cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{upd_body}",
         upd_body.len()
     ))?;
-    assert!(upd.contains("200 OK") && upd.contains("\"retention_days\":90"), "{upd}");
+    assert!(
+        upd.contains("200 OK") && upd.contains("\"retention_days\":90"),
+        "{upd}"
+    );
 
     let cfg_resp = req(&format!(
         "GET /api/config HTTP/1.1\r\nHost: localhost\r\nCookie: sentinel_session={cookie}\r\nConnection: close\r\n\r\n"

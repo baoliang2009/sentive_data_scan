@@ -18,6 +18,7 @@ pub mod mdns;
 pub mod model;
 pub mod notify;
 pub mod report;
+pub mod resource;
 pub mod rules;
 pub mod scan;
 pub mod server;

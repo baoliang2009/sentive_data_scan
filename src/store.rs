@@ -837,6 +837,34 @@ impl Store {
             "DELETE FROM scan_runs WHERE finished_at < ?1",
             params![cutoff],
         )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(removed)
+    }
+
+    /// 按精确路径或目录前缀清理 `files` / `findings` / `reported_events` 记录，
+    /// 避免在 `EventKind::Remove` 热路径全表加载 `files`。
+    pub fn remove_path_or_prefix(&self, path: &Path, prefix: &str) -> Result<usize> {
+        let exact = path_to_key(path);
+        let conn = self.conn()?;
+        let mut removed = 0usize;
+        if prefix.is_empty() {
+            for sql in [
+                "DELETE FROM files WHERE path = ?1",
+                "DELETE FROM findings WHERE path = ?1",
+                "DELETE FROM reported_events WHERE path = ?1",
+            ] {
+                removed += conn.execute(sql, params![exact])?;
+            }
+        } else {
+            let pattern = format!("{}%", escape_like(prefix));
+            for sql in [
+                "DELETE FROM files WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+                "DELETE FROM findings WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+                "DELETE FROM reported_events WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+            ] {
+                removed += conn.execute(sql, params![exact, pattern])?;
+            }
+        }
         Ok(removed)
     }
 

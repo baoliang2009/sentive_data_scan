@@ -108,6 +108,21 @@ pub fn clear_enrolled_token(store: &Store) {
     let _ = store.set_meta(META_ENROLLED_TOKEN, "");
 }
 
+/// 若客户端处于免配自动绑定模式（配置文件未手填 Token）且服务端返回 401，
+/// 自动清除本地失效 Token 以便下一轮重新申请上线，返回是否触发了清除。
+pub fn handle_auth_error(base_config: &Config, store: &Store, error: &anyhow::Error) -> bool {
+    if !base_config.server.agent_token.trim().is_empty() || enrolled_token(store).is_none() {
+        return false;
+    }
+    let msg = format!("{error:#}");
+    if msg.contains("（401）") || msg.contains("401") {
+        clear_enrolled_token(store);
+        tracing::warn!(error = %msg, "已自动清除失效的绑定凭据，将在下个周期重新申请上线");
+        return true;
+    }
+    false
+}
+
 /// 返回填充了有效 `agent_token` 的运行时配置副本（优先配置文件，其次本地已绑定凭据）。
 pub fn effective_config(config: &Config, store: &Store) -> Config {
     if !config.server.agent_token.trim().is_empty() {
@@ -168,8 +183,7 @@ pub fn ensure_enrolled(
         let msg = String::from_utf8_lossy(&resp);
         bail!("上线申请失败（HTTP {status}）：{msg}");
     }
-    let doc: serde_json::Value =
-        serde_json::from_slice(&resp).context("解析上线申请响应失败")?;
+    let doc: serde_json::Value = serde_json::from_slice(&resp).context("解析上线申请响应失败")?;
     match doc.get("status").and_then(|v| v.as_str()).unwrap_or("") {
         "approved" => {
             let token = doc
@@ -594,9 +608,21 @@ fn flush_pending_acks(config: &Config, store: &Store, identity: &Identity) {
                 let _ = store.clear_pending_ack(command_id);
             }
             Err(error) => {
+                let msg = format!("{error:#}");
+                // 400 / 404 等永久性客户端错误不再阻塞后续合法指令的回执。
+                if msg.contains("HTTP 400") || msg.contains("HTTP 404") || msg.contains("HTTP 410")
+                {
+                    tracing::warn!(
+                        command_id,
+                        error = %msg,
+                        "补偿回执被服务端永久拒绝，已丢弃以避免队头阻塞"
+                    );
+                    let _ = store.clear_pending_ack(command_id);
+                    continue;
+                }
                 tracing::debug!(
                     command_id,
-                    error = %error,
+                    error = %msg,
                     "补偿回执仍未送达，稍后重试"
                 );
                 break;

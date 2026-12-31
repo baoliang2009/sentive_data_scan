@@ -236,7 +236,8 @@ mod tests {
     #[test]
     fn named_locks_are_isolated_in_same_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let client = acquired(acquire_named(dir.path(), "sentinel").unwrap()).expect("client 应成功");
+        let client =
+            acquired(acquire_named(dir.path(), "sentinel").unwrap()).expect("client 应成功");
         let server =
             acquired(acquire_named(dir.path(), "sentinel-server").unwrap()).expect("server 应成功");
         assert!(

@@ -116,6 +116,7 @@ pub struct Scanner {
     large_file_lock: Mutex<()>,
     progress: Option<Arc<ScanProgress>>,
     forwarder: Option<Arc<crate::syslog::Forwarder>>,
+    resource_monitor: crate::resource::ResourceMonitor,
 }
 impl Scanner {
     pub fn new(config: Arc<Config>, store: Arc<Store>, rules: RuleSet) -> Result<Self> {
@@ -176,6 +177,7 @@ impl Scanner {
             large_file_lock: Mutex::new(()),
             progress: None,
             forwarder,
+            resource_monitor: crate::resource::ResourceMonitor::new(),
         })
     }
 
@@ -277,6 +279,11 @@ impl Scanner {
             let iterator = existing_roots.iter().flat_map(|root| self.walk(root));
             iterator.par_bridge().for_each(|entry| {
                 self.process_entry(&entry, Some(&states), force, &stats);
+                self.resource_monitor.throttle(
+                    self.config.scan.max_cpu_percent,
+                    self.config.scan.min_free_memory_mb,
+                    self.config.scan.throttle_ms,
+                );
             });
         });
 

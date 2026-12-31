@@ -944,9 +944,16 @@ impl Forwarder {
             path: path.to_path_buf(),
             findings,
         };
-        if let Err(std::sync::mpsc::TrySendError::Full(_)) = self.tx.try_send(job) {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!("syslog 外发队列已满，丢弃一批命中");
+        match self.tx.try_send(job) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!("syslog 外发队列已满，丢弃一批命中");
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!("syslog 外发后台线程已退出，告警投递失败");
+            }
         }
     }
 

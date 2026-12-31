@@ -66,6 +66,12 @@ pub struct ScanConfig {
     pub office_documents: bool,
     pub chunk_kb: usize,
     pub context_chars: usize,
+    /// 全量扫描 CPU 阈值（0..=100，默认 70）；0 表示不按 CPU 退避。
+    pub max_cpu_percent: u8,
+    /// 全量扫描最小可用内存阈值（MB，默认 512）；0 表示不按内存退避。
+    pub min_free_memory_mb: u64,
+    /// 全量扫描每处理完一个文件的基础 IO 间隔（ms，默认 10）；0 表示不额外休眠。
+    pub throttle_ms: u64,
 }
 
 impl Default for ScanConfig {
@@ -86,6 +92,9 @@ impl Default for ScanConfig {
             office_documents: true,
             chunk_kb: 1024,
             context_chars: 160,
+            max_cpu_percent: 70,
+            min_free_memory_mb: 512,
+            throttle_ms: 10,
         }
     }
 }

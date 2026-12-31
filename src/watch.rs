@@ -260,7 +260,8 @@ fn run_loop(
             Ok(next_scanner) => {
                 scanner = Arc::new(next_scanner);
                 if let Ok(identity) = crate::identity::Identity::load_or_create(&store, &merged) {
-                    let _ = crate::sync::report_revision(&startup_sync_cfg, &identity, bundle.revision);
+                    let _ =
+                        crate::sync::report_revision(&startup_sync_cfg, &identity, bundle.revision);
                 }
                 merged
             }
@@ -479,6 +480,9 @@ fn run_loop(
                 &active_config.logs_dir(),
                 crate::config::LOG_RETENTION_DAYS,
             );
+            if let Err(error) = store.prune(active_config.storage.retention_days) {
+                tracing::warn!(error = %error, "每日清理本地历史数据失败");
+            }
             last_log_prune = Instant::now();
         }
 
@@ -571,90 +575,97 @@ fn run_loop(
             if !enrolled {
                 // 等待管理员确认绑定期间不拉取策略，避免产生无意义的 401 日志。
             } else {
-            if !state_synced_from_server {
-                if let Ok(identity) =
-                    crate::identity::Identity::load_or_create(&store, &active_config)
-                {
-                    if let Ok(Some(_)) =
-                        crate::sync::sync_state_from_server(&sync_cfg, &store, &identity)
+                if !state_synced_from_server {
+                    if let Ok(identity) =
+                        crate::identity::Identity::load_or_create(&store, &active_config)
                     {
-                        state_synced_from_server = true;
+                        if let Ok(Some(_)) =
+                            crate::sync::sync_state_from_server(&sync_cfg, &store, &identity)
+                        {
+                            state_synced_from_server = true;
+                        }
                     }
                 }
-            }
-            match crate::sync::fetch_policy(&sync_cfg) {
-                Ok(Some(bundle)) if current_bundle.as_ref() != Some(&bundle) => {
-                    policy_synced_from_server = true;
-                    tracing::info!(revision = bundle.revision, "收到服务端新策略，正在热更新");
-                    let merged = Arc::new(crate::sync::apply_bundle(&base_config, &bundle));
-                    match crate::rules::RuleSet::build(&merged.rules).and_then(|rules| {
-                        Scanner::new(Arc::clone(&merged), Arc::clone(&store), rules)
-                    }) {
-                        Ok(next_scanner) => {
-                            scanner = Arc::new(next_scanner);
-                            active_config = merged;
-                            scan_roots = active_config.effective_roots();
-                            interval = scan_interval(&active_config);
-                            let next_watch_roots = canonical_watch_roots(&active_config);
-                            sync_watcher(
-                                active_config.watch.enabled,
-                                next_watch_roots,
-                                &mut watch_enabled,
-                                &mut watch_roots,
-                                &mut _watcher,
-                                &mut receiver,
-                                &scanner,
-                                &mut pending,
+                match crate::sync::fetch_policy(&sync_cfg) {
+                    Ok(Some(bundle)) if current_bundle.as_ref() != Some(&bundle) => {
+                        policy_synced_from_server = true;
+                        tracing::info!(revision = bundle.revision, "收到服务端新策略，正在热更新");
+                        let merged = Arc::new(crate::sync::apply_bundle(&base_config, &bundle));
+                        match crate::rules::RuleSet::build(&merged.rules).and_then(|rules| {
+                            Scanner::new(Arc::clone(&merged), Arc::clone(&store), rules)
+                        }) {
+                            Ok(next_scanner) => {
+                                scanner = Arc::new(next_scanner);
+                                active_config = merged;
+                                scan_roots = active_config.effective_roots();
+                                interval = scan_interval(&active_config);
+                                let next_watch_roots = canonical_watch_roots(&active_config);
+                                sync_watcher(
+                                    active_config.watch.enabled,
+                                    next_watch_roots,
+                                    &mut watch_enabled,
+                                    &mut watch_roots,
+                                    &mut _watcher,
+                                    &mut receiver,
+                                    &scanner,
+                                    &mut pending,
+                                );
+                                let _ = crate::sync::save_cached(&store, &bundle);
+                                if let Ok(identity) = crate::identity::Identity::load_or_create(
+                                    &store,
+                                    &active_config,
+                                ) {
+                                    let _ = crate::sync::report_revision(
+                                        &sync_cfg,
+                                        &identity,
+                                        bundle.revision,
+                                    );
+                                }
+                                current_bundle = Some(bundle);
+                                if state_synced_from_server {
+                                    pending_startup_scan = false;
+                                    startup_scan_deferred = false;
+                                }
+                                if !scan_roots.is_empty() {
+                                    spawn_background_scan(
+                                        Arc::clone(&scanner),
+                                        scan_roots.clone(),
+                                        "策略更新扫描",
+                                        Arc::clone(&full_scan_running),
+                                    );
+                                    last_full_scan = Instant::now();
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(error = %error, "应用服务端新策略失败，保留当前配置");
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {
+                        policy_synced_from_server = true;
+                        if startup_scan_deferred
+                            && state_synced_from_server
+                            && !scan_roots.is_empty()
+                        {
+                            startup_scan_deferred = false;
+                            tracing::info!("网络已恢复并同步服务端配置，补执行对账扫描");
+                            spawn_background_scan(
+                                Arc::clone(&scanner),
+                                scan_roots.clone(),
+                                "恢复联网对账扫描",
+                                Arc::clone(&full_scan_running),
                             );
-                            let _ = crate::sync::save_cached(&store, &bundle);
-                            if let Ok(identity) =
-                                crate::identity::Identity::load_or_create(&store, &active_config)
-                            {
-                                let _ = crate::sync::report_revision(
-                                    &sync_cfg,
-                                    &identity,
-                                    bundle.revision,
-                                );
-                            }
-                            current_bundle = Some(bundle);
-                            if state_synced_from_server {
-                                pending_startup_scan = false;
-                                startup_scan_deferred = false;
-                            }
-                            if !scan_roots.is_empty() {
-                                spawn_background_scan(
-                                    Arc::clone(&scanner),
-                                    scan_roots.clone(),
-                                    "策略更新扫描",
-                                    Arc::clone(&full_scan_running),
-                                );
-                                last_full_scan = Instant::now();
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(error = %error, "应用服务端新策略失败，保留当前配置");
+                            last_full_scan = Instant::now();
                         }
                     }
-                }
-                Ok(Some(_)) => {
-                    policy_synced_from_server = true;
-                    if startup_scan_deferred && state_synced_from_server && !scan_roots.is_empty() {
-                        startup_scan_deferred = false;
-                        tracing::info!("网络已恢复并同步服务端配置，补执行对账扫描");
-                        spawn_background_scan(
-                            Arc::clone(&scanner),
-                            scan_roots.clone(),
-                            "恢复联网对账扫描",
-                            Arc::clone(&full_scan_running),
-                        );
-                        last_full_scan = Instant::now();
+                    Ok(None) => {}
+                    Err(error) => {
+                        if crate::sync::handle_auth_error(&base_config, &store, &error) {
+                            state_synced_from_server = false;
+                        }
+                        tracing::warn!(error = %error, "拉取服务端策略失败");
                     }
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(error = %error, "拉取服务端策略失败");
-                }
-            }
             }
         }
 
@@ -695,6 +706,9 @@ fn run_loop(
                 entries.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
                 entries.truncate(max_pending);
                 pending.extend(entries);
+                if pending.capacity() > max_pending.saturating_mul(4) {
+                    pending.shrink_to_fit();
+                }
                 tracing::warn!(
                     kept = max_pending,
                     "待扫描队列超过上限，较早的落盘事件已丢弃（将由定时对账补齐）"
@@ -730,36 +744,11 @@ fn handle_event(event: Event, scanner: &Scanner, pending: &mut HashMap<PathBuf, 
         EventKind::Remove(_) => {
             for path in &event.paths {
                 pending.remove(path);
-            }
-            // 目录被删除时平台可能只给出目录路径本身；把该目录下所有已知
-            // 文件的台账（及上报记录）一并清理，避免旧命中残留到下一次
-            // 全量对账（默认 24 小时）。
-            let mut removals: Vec<PathBuf> = Vec::new();
-            let known = scanner.store.file_states().unwrap_or_default();
-            for path in &event.paths {
                 if scanner.is_internal_path(path) {
                     continue;
                 }
-                removals.push(path.clone());
-                // 目录被删除后 path 已不存在，只能根据台账反查：如果 path 本身
-                // 不是某个已登记文件，就按目录前缀清理其下所有已知文件。
-                let exact_key = crate::util::path_to_key(path);
-                let is_known_file = known.contains_key(&exact_key);
-                if !is_known_file {
-                    let prefix = path_to_prefix_string(path);
-                    if !prefix.is_empty() {
-                        for key in known.keys() {
-                            if key == &prefix || key.starts_with(&prefix) {
-                                removals.push(PathBuf::from(key));
-                            }
-                        }
-                    }
-                }
-            }
-            removals.sort();
-            removals.dedup();
-            for path in removals {
-                if let Err(error) = scanner.store.remove_file(&path) {
+                let prefix = path_to_prefix_string(path);
+                if let Err(error) = scanner.store.remove_path_or_prefix(path, &prefix) {
                     tracing::debug!(path = %path.display(), error = %error, "清理已删除文件记录失败");
                 }
             }
@@ -857,14 +846,21 @@ fn spawn_background_scan(
         tracing::debug!(label, "已有全量扫描正在后台运行，跳过本次重复触发");
         return;
     }
+    struct ResetFlag(Arc<AtomicBool>);
+    impl Drop for ResetFlag {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
     let flag = Arc::clone(&running_flag);
     let spawn_res = std::thread::Builder::new()
         .name("sentinel-bg-scan".to_string())
         .spawn(move || {
+            let _reset = ResetFlag(flag);
             let summary = scanner.scan_roots(&roots, false);
             log_summary(&summary, label);
             scanner.flush_syslog();
-            flag.store(false, Ordering::SeqCst);
         });
     if let Err(error) = spawn_res {
         running_flag.store(false, Ordering::SeqCst);

@@ -20,7 +20,7 @@ const QUEUE_CAPACITY: usize = 4096;
 
 struct RuntimeState {
     config: SyslogForwardConfig,
-    sender: Option<SyslogSender>,
+    sender: Option<Arc<SyslogSender>>,
 }
 
 enum Job {
@@ -96,19 +96,22 @@ impl ServerSyslogForwarder {
 
     /// 同步发送一条测试报文，用于控制台「测试 Syslog 转发」按钮。
     pub fn send_test(&self) -> Result<()> {
-        let guard = self
-            .state
-            .read()
-            .map_err(|_| anyhow::anyhow!("Syslog 转发配置锁已中毒"))?;
-        if !guard.config.enabled || guard.config.server.trim().is_empty() {
-            bail!("Syslog 外发未启用或目标地址为空，请先保存启用配置");
-        }
-        let Some(sender) = &guard.sender else {
-            bail!("Syslog 发送器初始化失败，请检查目标地址与协议配置");
+        let (app_name, sender) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| anyhow::anyhow!("Syslog 转发配置锁已中毒"))?;
+            if !guard.config.enabled || guard.config.server.trim().is_empty() {
+                bail!("Syslog 外发未启用或目标地址为空，请先保存启用配置");
+            }
+            let Some(sender) = guard.sender.as_ref().map(Arc::clone) else {
+                bail!("Syslog 发送器初始化失败，请检查目标地址与协议配置");
+            };
+            (guard.config.app_name.clone(), sender)
         };
         let payload = json!({
             "event": "test",
-            "app": guard.config.app_name,
+            "app": app_name,
             "hostname": crate::mdns::local_hostname(),
             "time": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             "message": "DataSentinel 服务端 Syslog 转发连通性测试",
@@ -117,7 +120,7 @@ impl ServerSyslogForwarder {
     }
 }
 
-fn build_sender(cfg: &SyslogForwardConfig) -> Option<SyslogSender> {
+fn build_sender(cfg: &SyslogForwardConfig) -> Option<Arc<SyslogSender>> {
     if !cfg.enabled || cfg.server.trim().is_empty() {
         return None;
     }
@@ -143,22 +146,29 @@ fn build_sender(cfg: &SyslogForwardConfig) -> Option<SyslogSender> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         mac_addr: String::new(),
     };
-    SyslogSender::from_config_with_identity(&syslog_cfg, identity)
+    SyslogSender::from_config_with_identity(&syslog_cfg, identity).map(Arc::new)
 }
 
 fn forward_batch(state: &Arc<RwLock<RuntimeState>>, batch: &IncomingBatch) {
-    let guard = match state.read() {
-        Ok(g) => g,
-        Err(_) => return,
+    let (sender, min_sev, include_snippet, target, protocol) = {
+        let guard = match state.read() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !guard.config.enabled {
+            return;
+        }
+        let Some(sender) = guard.sender.as_ref().map(Arc::clone) else {
+            return;
+        };
+        (
+            sender,
+            guard.config.min_severity,
+            guard.config.include_snippet,
+            guard.config.server.clone(),
+            guard.config.protocol.clone(),
+        )
     };
-    if !guard.config.enabled {
-        return;
-    }
-    let Some(sender) = &guard.sender else {
-        return;
-    };
-    let min_sev = guard.config.min_severity;
-    let include_snippet = guard.config.include_snippet;
 
     for finding in &batch.findings {
         let sev: Severity = finding.severity.trim().parse().unwrap_or(Severity::Medium);
@@ -168,8 +178,8 @@ fn forward_batch(state: &Arc<RwLock<RuntimeState>>, batch: &IncomingBatch) {
         let body = format_finding_json(batch, finding, sev, include_snippet);
         if let Err(error) = sender.send_event_json(sev, &finding.rule_id, &body) {
             tracing::warn!(
-                target = %guard.config.server,
-                protocol = %guard.config.protocol,
+                target = %target,
+                protocol = %protocol,
                 error = %error,
                 "服务端 Syslog 转发告警失败"
             );

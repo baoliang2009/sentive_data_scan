@@ -123,7 +123,11 @@ mod imp {
     use crate::config::ensure_private_dir;
 
     fn exec_line(exe: &str, config: &str, spec: &AutostartSpec, desktop: bool) -> String {
-        let q = if desktop { quote_desktop } else { quote_systemd };
+        let q = if desktop {
+            quote_desktop
+        } else {
+            quote_systemd
+        };
         if spec.is_server {
             format!("{} --config {} run", q(exe), q(config))
         } else {
@@ -139,11 +143,18 @@ mod imp {
             .join("systemd/user");
         ensure_private_dir(&unit_dir)?;
         let unit_path = unit_dir.join(spec.service_name);
-        let exec = exec_line(&exe.to_string_lossy(), &config.to_string_lossy(), spec, false);
+        let exec = exec_line(
+            &exe.to_string_lossy(),
+            &config.to_string_lossy(),
+            spec,
+            false,
+        );
         let unit = format!(
             "[Unit]\n\
              Description={desc}\n\
              After=graphical-session.target\n\
+             StartLimitIntervalSec=300\n\
+             StartLimitBurst=5\n\
              \n\
              [Service]\n\
              Type=simple\n\
@@ -183,7 +194,12 @@ mod imp {
             .join("autostart");
         ensure_private_dir(&autostart_dir)?;
         let desktop_path = autostart_dir.join(spec.desktop_name);
-        let desktop_exec = exec_line(&exe.to_string_lossy(), &config.to_string_lossy(), spec, true);
+        let desktop_exec = exec_line(
+            &exe.to_string_lossy(),
+            &config.to_string_lossy(),
+            spec,
+            true,
+        );
         let desktop = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
@@ -342,7 +358,10 @@ mod imp {
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>ProcessType</key>
   <string>Background</string>
   <key>StandardOutPath</key>
@@ -529,7 +548,15 @@ mod imp {
 
         let run_key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
         let status = Command::new("reg")
-            .args(["add", run_key, "/v", spec.windows_task, "/t", "REG_SZ", "/d"])
+            .args([
+                "add",
+                run_key,
+                "/v",
+                spec.windows_task,
+                "/t",
+                "REG_SZ",
+                "/d",
+            ])
             .arg(command.as_str())
             .arg("/f")
             .status();
